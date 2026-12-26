@@ -3,8 +3,8 @@
 	"gd": {
 		"win": "2.2091"
 	},
-	"id": "iliashdz.bismuth",
-	"name": "Bismuth (experimental)",
+	"id": "iliashdzfork.bismuth",
+	"name": "IliasHDZFork",
 	"version": "v1.2.0-alpha",
 	"developers": ["IliasHDZ", "BodSZN"],
 	"description": "Rendering optimization mod",
@@ -12,6 +12,7 @@
 		"geode.node-ids": ">=v1.20.0"
 	},
 	"incompatibilities": {
+		"iliashdz.bismuth": "*",
 		"kevadroz.practicecheckpointpermanence": { "breaking": true, "version": "1.0.0" }
 	},
 	"tags": [

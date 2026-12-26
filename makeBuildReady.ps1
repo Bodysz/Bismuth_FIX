@@ -1,3 +1,3 @@
-Rename-Item -Path "build\iliashdz.bismuth.geode" -NewName "iliashdz.bismuth.zip"
-Compress-Archive -Path "build\iliashdz.bismuth.pdb" -Update -DestinationPath "build\iliashdz.bismuth.zip"
-Rename-Item -Path "build\iliashdz.bismuth.zip" -NewName "iliashdz.bismuth.geode"
+Rename-Item -Path "build\iliashdzfork.bismuth.geode" -NewName "iliashdzfork.bismuth.zip"
+Compress-Archive -Path "build\iliashdzfork.bismuth.pdb" -Update -DestinationPath "build\iliashdzfork.bismuth.zip"
+Rename-Item -Path "build\iliashdzfork.bismuth.zip" -NewName "iliashdzfork.bismuth.geode"

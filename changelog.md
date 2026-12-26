@@ -4,6 +4,7 @@
 - Added enter effects, edge fading, skewing and mirror portals
 - Area triggers and custom enter effects are now handled by the GPU
 - Animated objects are now drawn by the GPU
+- This version has its own id now, so updates of the original mod don't replace it
 - Added a button to the pause menu, it opens a popup where Bismuth and the debug tools can be turned on and off
 - Removed the warning at the start of every level
 - Fixed particles, animated objects, labels, coins, keys and breakable blocks
