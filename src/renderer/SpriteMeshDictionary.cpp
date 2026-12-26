@@ -1,55 +1,53 @@
 #include "SpriteMeshDictionary.hpp"
-#include "Geode/cocos/sprite_nodes/CCSpriteFrame.h"
-#include "Geode/cocos/sprite_nodes/CCSpriteFrameCache.h"
 #include "common.hpp"
-#include "glm/fwd.hpp"
 #include <matjson.hpp>
 #include <optional>
 #include <unordered_map>
 
 using namespace geode::prelude;
 
-static std::unordered_map<CCSprite*, CCSpriteFrame*> spriteFramesOfSprites;
+/*
+    Sprites don't remember which frame they have been created with,
+    but the place on the sprite sheet is enough to tell.
+*/
+struct FrameKey {
+    CCTexture2D* texture;
+    std::array<i32, 4> rect;
+    bool rotated;
 
-#include <Geode/modify/CCSprite.hpp>
-class $modify(SpriteMeshDictionaryCCSprite, CCSprite) {
-    bool initWithSpriteFrame(CCSpriteFrame* frame) {
-        if (CCSprite::initWithSpriteFrame(frame)) {
-            spriteFramesOfSprites[this] = frame;
-            return true;
-        }
-        return false;
+    FrameKey(CCTexture2D* texture, const CCRect& rect, bool rotated)
+        : texture(texture), rotated(rotated)
+    {
+        this->rect = {
+            (i32)std::lround(rect.origin.x * 8.0f),
+            (i32)std::lround(rect.origin.y * 8.0f),
+            (i32)std::lround(rect.size.width * 8.0f),
+            (i32)std::lround(rect.size.height * 8.0f)
+        };
     }
 
-    ~SpriteMeshDictionaryCCSprite() {
-        spriteFramesOfSprites.erase(this);
+    bool operator==(const FrameKey&) const = default;
+};
+
+template <>
+struct std::hash<FrameKey> {
+    std::size_t operator()(const FrameKey& key) const noexcept {
+        u64 hash = (u64)key.texture ^ (key.rotated ? 0x9e3779b97f4a7c15 : 0);
+        for (auto value : key.rect)
+            hash = (hash ^ (u32)value) * 0x100000001b3;
+        return hash ^ (hash >> 32);
     }
 };
 
-static std::unordered_map<CCSpriteFrame*, ConvexList> spriteMeshesPerFrame;
-
-ConvexList* SpriteMeshDictionary::getSpriteMeshForSprite(cocos2d::CCSprite* sprite) {
-    auto frameIt = spriteFramesOfSprites.find(sprite);
-    if (frameIt == spriteFramesOfSprites.end())
-        return nullptr;
-
-    auto meshIt = spriteMeshesPerFrame.find(frameIt->second);
-    if (meshIt == spriteMeshesPerFrame.end())
-        return nullptr;
-
-    return &meshIt->second;
-}
-
-static std::optional<ConvexList> parseConvexList(const matjson::Value& array);
+static std::unordered_map<std::string, ConvexList> spriteMeshes;
+static std::unordered_map<FrameKey, const ConvexList*> spriteMeshesPerFrame;
 
 static asp::fs::Path lastLoadedFilePath = "";
 
-void SpriteMeshDictionary::loadFromFile(const asp::fs::Path& path) {
-    if (lastLoadedFilePath == path)
-        return;
-    lastLoadedFilePath = path;
+static std::optional<ConvexList> parseConvexList(const matjson::Value& array);
 
-    spriteMeshesPerFrame.clear();
+static void parseFile(const asp::fs::Path& path) {
+    spriteMeshes.clear();
 
     auto source = readResourceFile(path);
     if (!source.has_value())
@@ -60,25 +58,37 @@ void SpriteMeshDictionary::loadFromFile(const asp::fs::Path& path) {
         return;
 
     auto value = result.unwrap();
-
     if (!value.isObject())
         return;
 
-    auto frames = value.as<std::map<std::string, matjson::Value>>();
-    if (!frames.ok())
-        return;
-
-    for (auto [key, value] : frames.unwrap()) {
-        CCSpriteFrame* frame = CCSpriteFrameCache::get()->spriteFrameByName(key.c_str());
-        if (!frame)
-            continue;
-
-        std::optional<ConvexList> convexList = parseConvexList(value);
-        if (!convexList.has_value())
-            continue;
-
-        spriteMeshesPerFrame[frame] = convexList.value();
+    for (const auto& [name, polygons] : value) {
+        auto convexList = parseConvexList(polygons);
+        if (convexList.has_value())
+            spriteMeshes[name] = convexList.value();
     }
+}
+
+void SpriteMeshDictionary::loadFromFile(const asp::fs::Path& path) {
+    if (lastLoadedFilePath != path) {
+        lastLoadedFilePath = path;
+        parseFile(path);
+    }
+
+    spriteMeshesPerFrame.clear();
+
+    auto cache = CCSpriteFrameCache::get();
+    for (const auto& [name, mesh] : spriteMeshes) {
+        auto frame = cache->spriteFrameByName(name.c_str());
+        if (frame)
+            spriteMeshesPerFrame[FrameKey(frame->getTexture(), frame->getRect(), frame->isRotated())] = &mesh;
+    }
+}
+
+const ConvexList* SpriteMeshDictionary::getSpriteMeshForSprite(CCSprite* sprite) {
+    auto it = spriteMeshesPerFrame.find(
+        FrameKey(sprite->getTexture(), sprite->getTextureRect(), sprite->isTextureRectRotated())
+    );
+    return it != spriteMeshesPerFrame.end() ? it->second : nullptr;
 }
 
 static std::optional<ConvexPolygon> parseConvexPolygon(const matjson::Value& array);

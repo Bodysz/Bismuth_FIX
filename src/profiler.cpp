@@ -1,3 +1,8 @@
+#include "profiler.hpp"
+
+// All of this does something every frame, so it should not be in regular builds
+#ifdef PROFILER_ENABLED
+
 #include <Geode/Geode.hpp>
 #include <unordered_map>
 #include <vector>
@@ -181,3 +186,5 @@ _PROFILER_HOOK_VOID(GJBaseGameLayer, processPlayerFollowActions, float);
 _PROFILER_HOOK_VOID(GJBaseGameLayer, processAdvancedFollowActions, float);
 _PROFILER_HOOK_VOID(GJBaseGameLayer, processFollowActions);
 _PROFILER_HOOK_VOID(GJBaseGameLayer, processMoveActionsStep, float, bool);
+
+#endif

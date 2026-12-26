@@ -1,0 +1,428 @@
+#include "ObjectClassifier.hpp"
+#include "SyncedAnimation.hpp"
+
+#include <Geode/binding/AdvancedFollowTriggerObject.hpp>
+#include <Geode/binding/CheckpointGameObject.hpp>
+#include <Geode/binding/EnhancedTriggerObject.hpp>
+#include <Geode/binding/EnterEffectObject.hpp>
+#include <Geode/binding/GameManager.hpp>
+#include <Geode/binding/GradientTriggerObject.hpp>
+#include <Geode/binding/KeyframeGameObject.hpp>
+#include <Geode/binding/SFXTriggerGameObject.hpp>
+#include <Geode/binding/TextGameObject.hpp>
+#include <Geode/binding/TransformTriggerGameObject.hpp>
+
+using namespace geode::prelude;
+
+#define COLLISION_BLOCK_OBJECT_ID 143
+
+#define STEPS_PER_SECOND 240.0f
+
+// How far objects can drift before they are left to the game, and how many of them that can be
+#define DRIFT_LIMIT        0.03f
+#define DRIFT_OBJECT_LIMIT 2500
+
+ObjectClassifier::ObjectClassifier(PlayLayer* layer, BatchNodeTable& nodeTable)
+    : layer(layer), nodeTable(nodeTable)
+{
+    findSpecialGroups();
+    findAreaTargets();
+}
+
+ObjectClassifier::Kind ObjectClassifier::getKind(GameObject* object) {
+    auto [it, isNew] = kinds.try_emplace(*(void**)object, Kind::SPECIAL);
+    if (!isNew)
+        return it->second;
+
+    if (typeinfo_cast<EffectGameObject*>(object))
+        it->second = Kind::TRIGGER;
+    else if (typeid(*object) == typeid(EnhancedGameObject))
+        it->second = Kind::ENHANCED;
+    else if (typeid(*object) == typeid(GameObject) || typeid(*object) == typeid(TextGameObject))
+        it->second = Kind::SIMPLE;
+
+    return it->second;
+}
+
+//// TRIGGERS ////
+
+// These only do something with their target that doesn't involve the position of it
+static bool isTargetPositionUnused(EffectGameObject* trigger) {
+    switch (trigger->m_objectID) {
+    case MOVE_TRIGGER_ID:
+        return !trigger->m_useMoveTarget &&
+               !trigger->m_isDirectionFollowSnap360 &&
+               !trigger->m_isDynamicMode;
+    case ROTATE_TRIGGER_ID:
+        return !trigger->m_isDynamicMode &&
+               !trigger->m_rotateFollowP1 &&
+               !trigger->m_rotateFollowP2 &&
+               trigger->m_rotationTargetID <= 0;
+    case SCALE_TRIGGER_ID: {
+        auto scale = static_cast<TransformTriggerGameObject*>(trigger);
+        return !scale->m_relativeScale && !scale->m_relativeRotation;
+    }
+    case FOLLOW_TRIGGER_ID:
+    case ALPHA_TRIGGER_ID:
+    case PULSE_TRIGGER_ID:
+    case TOGGLE_TRIGGER_ID:
+    case SPAWN_TRIGGER_ID:
+    case STOP_TRIGGER_ID:
+    case TOUCH_TRIGGER_ID:
+    case COUNT_TRIGGER_ID:
+    case INSTANT_COUNT_TRIGGER_ID:
+    case COLLISION_TRIGGER_ID:
+    case ON_DEATH_TRIGGER_ID:
+    case TOGGLE_ORB_ID:
+        return true;
+    default:
+        return trigger->m_objectID >= FIRST_AREA_TRIGGER_ID &&
+               trigger->m_objectID <= LAST_ENTER_EFFECT_TRIGGER_ID &&
+               trigger->m_objectID != ADVANCED_FOLLOW_TRIGGER_ID;
+    }
+}
+
+// Same as above, but these change every object in their target group on its own
+static bool isTargetUnsupported(EffectGameObject* trigger) {
+    int id = trigger->m_objectID;
+
+    return id == FOLLOW_PLAYER_Y_TRIGGER_ID ||
+           id == OBJECT_CONTROL_TRIGGER_ID ||
+           id == ADVANCED_FOLLOW_TRIGGER_ID ||
+           id == EDIT_ADVANCED_FOLLOW_TRIGGER_ID ||
+           id == RETARGET_ADVANCED_FOLLOW_TRIGGER_ID;
+}
+
+// These make the game remember something about every object they affect
+static bool isAreaTriggerSupported(EffectGameObject* trigger) {
+    auto area = typeinfo_cast<EnterEffectObject*>(trigger);
+    return area && !area->m_easeOutEnabled && !area->m_dontEditAreaParent;
+}
+
+// The distance between two neighbouring floats
+static float getFloatPrecision(float value) {
+    return std::nextafter(value, std::numeric_limits<float>::infinity()) - value;
+}
+
+// How much bigger a group gets, which makes everything that was lost before bigger too
+static float getGrowth(EffectGameObject* trigger) {
+    if (trigger->m_objectID != SCALE_TRIGGER_ID)
+        return 1.0f;
+
+    auto getScale = [](float scale, bool isDivided) {
+        return std::abs(isDivided && scale != 0.0f ? 1.0f / scale : scale);
+    };
+
+    auto scale = static_cast<TransformTriggerGameObject*>(trigger);
+    return std::max({
+        getScale(scale->m_objectScaleX, scale->m_divideX),
+        getScale(scale->m_objectScaleY, scale->m_divideY),
+        1.0f
+    });
+}
+
+/*
+    The game rounds the position of every object to a float each step a group is being
+    rotated or scaled. That's not much, but it adds up. Far into a level the objects end
+    up visibly out of place, each one of them in a different direction.
+*/
+static float getDrift(EffectGameObject* trigger, CCPoint center) {
+    float steps = std::max(trigger->m_duration * STEPS_PER_SECOND, 1.0f);
+    float precision = getFloatPrecision(std::max(std::abs(center.x), std::abs(center.y)));
+
+    return precision * std::sqrt(steps * getGrowth(trigger) / 12.0f);
+}
+
+void ObjectClassifier::addDriftingGroup(EffectGameObject* trigger) {
+    int id = trigger->m_targetGroupID;
+    if (id <= 0 || id >= GROUP_ID_COUNT || trigger->m_centerGroupID <= 0)
+        return;
+
+    auto center = layer->tryGetMainObject(trigger->m_centerGroupID);
+    if (!center)
+        return;
+
+    float drift = getDrift(trigger, center->m_startPosition);
+    if (drift > DRIFT_LIMIT)
+        driftingGroups.push_back({ drift, id });
+}
+
+void ObjectClassifier::findDriftingGroups() {
+    std::sort(driftingGroups.begin(), driftingGroups.end(), std::greater<>());
+    usize objectCount = 0;
+
+    for (auto [_, id] : driftingGroups) {
+        if (unsupportedGroups.test(id) || (usize)id >= layer->m_groups.size() || !layer->m_groups[id])
+            continue;
+
+        usize count = layer->m_groups[id]->count();
+        if (objectCount + count > DRIFT_OBJECT_LIMIT)
+            continue;
+
+        objectCount += count;
+        unsupportedGroups.set(id);
+    }
+}
+
+void ObjectClassifier::addTrigger(EffectGameObject* trigger) {
+    int id = trigger->m_objectID;
+
+    if (id == ROTATE_TRIGGER_ID || id == SCALE_TRIGGER_ID)
+        addDriftingGroup(trigger);
+
+    if (isTargetUnsupported(trigger))
+        unsupportedTargets.insert(trigger->m_targetGroupID);
+
+    // The triggers after these only edit the effects that already exist
+    if (id >= FIRST_AREA_TRIGGER_ID && id < FIRST_EDIT_AREA_TRIGGER_ID) {
+        auto& targets = isAreaTriggerSupported(trigger) ? areaTargetGroups : unsupportedTargets;
+        targets.insert(trigger->m_targetGroupID);
+    }
+
+    if (!isTargetPositionUnused(trigger))
+        positionTargets.insert(trigger->m_targetGroupID);
+
+    positionTargets.insert({
+        trigger->m_centerGroupID,
+        trigger->m_targetModCenterID,
+        trigger->m_rotationTargetID,
+        trigger->m_specialTarget
+    });
+
+    if (auto follow = typeinfo_cast<AdvancedFollowTriggerObject*>(trigger)) {
+        positionTargets.insert({
+            follow->m_startSpeedReference,
+            follow->m_startDirectionReference,
+            follow->m_maxRangeReference
+        });
+    } else if (auto gradient = typeinfo_cast<GradientTriggerObject*>(trigger)) {
+        positionTargets.insert({
+            gradient->m_upBottomLeftID,
+            gradient->m_downBottomRightID,
+            gradient->m_leftTopLeftID,
+            gradient->m_rightTopRightID
+        });
+    } else if (auto sfx = typeinfo_cast<SFXTriggerGameObject*>(trigger)) {
+        positionTargets.insert({ sfx->m_sfxGroup, sfx->m_groupID });
+    } else if (auto checkpoint = typeinfo_cast<CheckpointGameObject*>(trigger))
+        positionTargets.insert(checkpoint->m_respawnID);
+    else if (auto keyframe = typeinfo_cast<KeyframeGameObject*>(trigger))
+        positionTargets.insert(keyframe->m_keyframeGroup);
+
+    if (auto enhanced = typeinfo_cast<EnhancedTriggerObject*>(trigger)) {
+        positionTargets.insert({
+            enhanced->m_minXID,
+            enhanced->m_minYID,
+            enhanced->m_maxXID,
+            enhanced->m_maxYID
+        });
+    }
+}
+
+void ObjectClassifier::findSpecialGroups() {
+    for (auto object : CCArrayExt<GameObject*, false>(layer->m_objects)) {
+        if (getKind(object) == Kind::TRIGGER)
+            addTrigger(static_cast<EffectGameObject*>(object));
+    }
+
+    // Spawn triggers can make other triggers target a different group
+    layer->addRemapTargets(areaTargetGroups);
+    layer->addRemapTargets(unsupportedTargets);
+    layer->addRemapTargets(positionTargets);
+
+    for (int id : unsupportedTargets) {
+        if (id > 0 && id < GROUP_ID_COUNT)
+            unsupportedGroups.set(id);
+    }
+
+    findDriftingGroups();
+
+    // The parent of a group always represents the position of that group
+    for (auto [_, objects] : CCDictionaryExt<int, CCArray*>(layer->m_parentGroupsDict)) {
+        for (auto object : CCArrayExt<GameObject*, false>(objects))
+            usedPositions.insert(object);
+    }
+
+    for (int id : positionTargets) {
+        if (id <= 0 || id >= GROUP_ID_COUNT || (usize)id >= layer->m_groups.size())
+            continue;
+
+        auto parents = static_cast<CCArray*>(layer->m_parentGroupsDict->objectForKey(id));
+        if (parents && parents->count() > 0)
+            continue;
+
+        for (auto object : CCArrayExt<GameObject*, false>(layer->m_groups[id]))
+            usedPositions.insert(object);
+    }
+}
+
+void ObjectClassifier::findAreaTargets() {
+    AreaTargets::GroupSet areaGroups;
+    for (int id : areaTargetGroups) {
+        if (id > 0 && id < GROUP_ID_COUNT)
+            areaGroups.set(id);
+    }
+
+    areaTargets.find(layer, areaGroups, unsupportedGroups);
+
+    for (const auto& entry : areaTargets.getEntries()) {
+        if (entry.parent && isDrawable(entry.object) && !isSupported(entry.object))
+            areaTargets.addLiveObject(entry);
+    }
+}
+
+//// OBJECTS ////
+
+bool ObjectClassifier::isInGroup(GameObject* object, const std::bitset<GROUP_ID_COUNT>& groups) const {
+    if (!object->m_groups)
+        return false;
+
+    for (i32 i = 0; i < std::min<i32>(object->m_groupCount, 10); i++) {
+        i32 id = (*object->m_groups)[i];
+        if (id > 0 && id < GROUP_ID_COUNT && groups[id])
+            return true;
+    }
+    return false;
+}
+
+bool ObjectClassifier::hasOnlySprites(CCSprite* sprite) {
+    auto children = sprite->getChildren();
+    if (!children)
+        return true;
+
+    for (auto child : CCArrayExt<CCNode*, false>(children)) {
+        auto childSprite = typeinfo_cast<CCSprite*>(child);
+        if (!childSprite || !hasOnlySprites(childSprite))
+            return false;
+    }
+    return true;
+}
+
+static CCSpriteFrame* findFrame(const char* name) {
+    auto cache = CCSpriteFrameCache::get();
+    if (auto frame = typeinfo_cast<CCSpriteFrame*>(cache->m_pSpriteFrames->objectForKey(name)))
+        return frame;
+
+    // Frames can have a second name
+    bool hasAlias = cache->m_pSpriteFramesAliases && cache->m_pSpriteFramesAliases->objectForKey(name);
+    return hasAlias ? cache->spriteFrameByName(name) : nullptr;
+}
+
+static bool hasUsableImages(CCArray* names, EnhancedGameObject* object, bool needsSameSize) {
+    if (names->count() < (u32)object->m_frames)
+        return false;
+
+    std::optional<CCSize> size;
+
+    for (i32 i = 0; i < object->m_frames; i++) {
+        // Some lists have more images than there are in the game. Looking for these the
+        // usual way would return the placeholder of Geode.
+        auto name  = names->stringAtIndex(i);
+        auto frame = name ? findFrame(name->getCString()) : nullptr;
+        if (!frame || frame->isUsingFallback())
+            return false;
+
+        if (!size)
+            size = frame->getOriginalSize();
+        if (needsSameSize && !size->equals(frame->getOriginalSize()))
+            return false;
+    }
+
+    return true;
+}
+
+bool ObjectClassifier::isAnimationSupported(EnhancedGameObject* object) {
+    if (!object->getHasSyncedAnimation() || !SyncedAnimation::find(object))
+        return false;
+
+    auto [it, isNew] = usableImages.try_emplace(object->m_objectID, false);
+    if (isNew) {
+        auto manager = GameManager::get();
+        auto main    = typeinfo_cast<CCArray*>(manager->m_mainFramesForAnimation->objectForKey(object->m_objectID));
+        auto detail  = typeinfo_cast<CCArray*>(manager->m_detailFramesForAnimation->objectForKey(object->m_objectID));
+
+        // The color sprite only stays in the center if all the images have the same size
+        bool hasColorSprite = object->m_colorSprite != nullptr;
+        it->second = main && hasUsableImages(main, object, hasColorSprite) &&
+                     (!hasColorSprite || !detail || hasUsableImages(detail, object, false));
+    }
+    return it->second;
+}
+
+bool ObjectClassifier::isPositionUsed(GameObject* object) const {
+    return usedPositions.contains(object);
+}
+
+bool ObjectClassifier::isDrawable(GameObject* object) {
+    return !object->isTrigger() &&
+           !object->m_isHide &&
+           !object->m_isInvisible &&
+           !object->m_isUIObject &&
+           object->m_objectID != GUIDE_OBJECT_ID &&
+           object->m_objectID != KEYFRAME_OBJECT_ID;
+}
+
+bool ObjectClassifier::isSupported(GameObject* object) {
+    auto kind = getKind(object);
+    if (kind != Kind::SIMPLE && kind != Kind::ENHANCED)
+        return false;
+
+    // The game does something with these when they are touched or while they are visible
+    if (
+        object == layer->m_anticheatSpike ||
+        object == layer->m_endPortal ||
+        object->m_objectType == GameObjectType::Breakable ||
+        object->m_objectType == GameObjectType::SecretCoin ||
+        object->m_objectType == GameObjectType::UserCoin ||
+        object->m_objectType == GameObjectType::Collectible ||
+        object->m_objectID == COLLISION_BLOCK_OBJECT_ID ||
+        object->m_isInvisibleBlock ||
+        object->m_hasParticles ||
+        object->m_hasAnimatedChild ||
+        object->m_linkVisibleIndex > 0 ||
+        object->m_addToNodeContainer ||
+        object->m_isDisabled ||
+        object->m_unk3F8
+    ) {
+        return false;
+    }
+
+    if (kind == Kind::ENHANCED) {
+        auto enhanced = static_cast<EnhancedGameObject*>(object);
+        bool isAnimated = enhanced->getHasSyncedAnimation() ||
+                          enhanced->m_hasCustomAnimation ||
+                          enhanced->m_usesSpecialAnimation ||
+                          enhanced->m_animateOnTrigger;
+
+        if (isAnimated && !isAnimationSupported(enhanced))
+            return false;
+    }
+
+    // The color sprite can't be moved between batch nodes or has a transformation of its own
+    if (object->m_colorSprite && (object->m_unk28c || object->m_colorSpriteLocked))
+        return false;
+
+    if (isInGroup(object, unsupportedGroups))
+        return false;
+
+    if (!areaTargets.isSupported(object) || areaTargets.isParentOfLiveObject(object))
+        return false;
+
+    // The game doesn't move these in every direction
+    if (object->m_tempOffsetXRelated && areaTargets.isAffected(object))
+        return false;
+
+    if (object->m_enterChannel < 0 || object->m_enterChannel >= ENTER_CHANNEL_LIMIT)
+        return false;
+
+    if (object->m_scaleX == 0.0f || object->m_scaleY == 0.0f)
+        return false;
+
+    i32 zLayer = (i32)object->m_zLayer != 0 ? (i32)object->m_zLayer : (i32)object->m_defaultZLayer;
+    if (nodeTable.find(zLayer, false, object->getParentMode()) == BatchNodeTable::NONE)
+        return false;
+
+    return hasOnlySprites(object) &&
+           (!object->m_colorSprite || hasOnlySprites(object->m_colorSprite)) &&
+           (!object->m_glowSprite  || hasOnlySprites(object->m_glowSprite));
+}

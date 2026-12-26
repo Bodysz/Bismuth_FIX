@@ -3,7 +3,21 @@
 #include "Shader.hpp"
 #include <common.hpp>
 
-class Renderer;
+class OverdrawView;
+
+class PreDrawNode : public cocos2d::CCNode {
+public:
+    inline PreDrawNode(OverdrawView* view)
+        : view(view) {}
+
+    void draw() override;
+
+    // The view could be gone before this node
+    inline void removeView() { view = nullptr; }
+
+private:
+    OverdrawView* view;
+};
 
 class OverdrawView : public cocos2d::CCNode {
 public:
@@ -13,8 +27,6 @@ public:
         this->enabled = enabled;
         if (!enabled)
             stencilBuffer.clear();
-        else if (!initialized)
-            init();
     }
 
     inline bool isEnabled() { return enabled; }
@@ -39,11 +51,9 @@ private:
 
 private:
     bool enabled = false;
-    bool stencilEnabled = false;
-    bool initialized = false;
 
-    cocos2d::CCNode* preDrawNode;
-    cocos2d::CCLabelBMFont* label;
+    PreDrawNode* preDrawNode = nullptr;
+    cocos2d::CCLabelBMFont* label = nullptr;
 
     float overdrawRate = 0.0f;
 

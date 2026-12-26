@@ -5,8 +5,8 @@
 	},
 	"id": "iliashdz.bismuth",
 	"name": "Bismuth (experimental)",
-	"version": "v1.1.1-alpha",
-	"developer": "IliasHDZ",
+	"version": "v1.2.0-alpha",
+	"developers": ["IliasHDZ", "BodSZN"],
 	"description": "Rendering optimization mod",
 	"dependencies": {
 		"geode.node-ids": ">=v1.20.0"
@@ -28,8 +28,10 @@
 			"resources/shaders/*.frag",
 			"resources/shaders/*.comp",
 			"resources/shaders/*.h",
-			"resources/shaders/headers/*.h",
-			"resources/*.json"
+			"resources/shaders/headers/*.h"
+		],
+		"sprites": [
+			"resources/pause-icon.png"
 		]
 	},
 	"settings": {
@@ -38,25 +40,17 @@
 			"type": "bool",
 			"default": true
 		},
-		"gpu_core_count": {
-			"name": "GPU core count",
-			"type": "int",
-			"default": 0,
-			"max": 20000,
-			"min": 0,
-			"description": "Here, you can manually specify your GPU core count. If set at 0, Bismuth attempts to find the core count manually. If it can't find it, make sure you set this value correctly. You can also try different values to see how it affects performance."
-		},
 		"debug_tools": {
 			"name": "Enable debug tools",
 			"type": "bool",
 			"default": false,
-			"description": "Allows you to enable and disable Bismuth while playing by pressing F8. It also allows you to use Difference Mode by pressing F9 (Difference Mode is very unstable).\n\n WARNING: This option effectively removes any optimization."
+			"description": "Allows you to enable and disable Bismuth while playing by pressing F8. It also allows you to use Difference Mode by pressing F9. Everything that looks the same as without Bismuth is dark, and everything that doesn't lights up and gets written down in the save folder of the mod.\n\n WARNING: This option effectively removes any optimization."
 		},
 		"enable_sprite_meshes": {
 			"name": "Enable sprite meshes",
 			"type": "bool",
 			"default": true,
-			"description": "Makes the meshes of certain objects smaller, cutting out transparent bits. This results in less pixels needing to be drawn and less overdraw.\n\nHaving this enabled will make the edges of spikes look jagged.\n\n There is no reason to disable this except for perfectly matching difference mode."
+			"description": "Leaves out the transparent parts around sprites. This results in less pixels needing to be drawn and less overdraw. It doesn't change how anything looks."
 		},
 		"disable_object_pulse": {
 			"name": "Disable object pulse",

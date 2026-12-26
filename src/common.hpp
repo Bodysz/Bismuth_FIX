@@ -11,15 +11,32 @@
 #include <memory>
 #include <stdint.h>
 
-#define MOVE_TRIGGER_ID   901
-#define ALPHA_TRIGGER_ID  1007
-#define TOGGLE_TRIGGER_ID 1049
-#define ROTATE_TRIGGER_ID 1346
-#define FOLLOW_TRIGGER_ID 1347
-#define TOGGLE_ORB_ID     1594
+#define MOVE_TRIGGER_ID            901
+#define PULSE_TRIGGER_ID           1006
+#define ALPHA_TRIGGER_ID           1007
+#define TOGGLE_TRIGGER_ID          1049
+#define SPAWN_TRIGGER_ID           1268
+#define ROTATE_TRIGGER_ID          1346
+#define FOLLOW_TRIGGER_ID          1347
+#define TOGGLE_ORB_ID              1594
+#define TOUCH_TRIGGER_ID           1595
+#define COUNT_TRIGGER_ID           1611
+#define STOP_TRIGGER_ID            1616
+#define INSTANT_COUNT_TRIGGER_ID   1811
+#define ON_DEATH_TRIGGER_ID        1812
+#define FOLLOW_PLAYER_Y_TRIGGER_ID 1814
+#define COLLISION_TRIGGER_ID       1815
+#define SCALE_TRIGGER_ID           2067
 
-#define CAMERA_STATIC_TRIGGER_ID 1914
-#define CAMERA_EDGE_TRIGGER_ID   2062
+#define FIRST_AREA_TRIGGER_ID               3006
+#define FIRST_EDIT_AREA_TRIGGER_ID          3011
+#define LAST_AREA_TRIGGER_ID                3015
+#define ADVANCED_FOLLOW_TRIGGER_ID          3016
+#define FIRST_ENTER_EFFECT_TRIGGER_ID       3017
+#define LAST_ENTER_EFFECT_TRIGGER_ID        3021
+#define OBJECT_CONTROL_TRIGGER_ID           3655
+#define EDIT_ADVANCED_FOLLOW_TRIGGER_ID     3660
+#define RETARGET_ADVANCED_FOLLOW_TRIGGER_ID 3661
 
 #define GUIDE_OBJECT_ID    2016
 #define KEYFRAME_OBJECT_ID 3032

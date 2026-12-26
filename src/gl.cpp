@@ -28,6 +28,7 @@ void loadNewerOpenGLFunctions() {
     glMultiDrawElementsIndirect = glGetProcAddress("glMultiDrawElementsIndirect");
     glMultiDrawArraysIndirect = glGetProcAddress("glMultiDrawArraysIndirect");
     glDispatchCompute = glGetProcAddress("glDispatchCompute");
+    glDispatchComputeIndirect = glGetProcAddress("glDispatchComputeIndirect");
     glSpecializeShader = glGetProcAddress("glSpecializeShader");
     glGetProgramResourceIndex = glGetProcAddress("glGetProgramResourceIndex");
     glShaderStorageBlockBinding = glGetProcAddress("glShaderStorageBlockBinding");

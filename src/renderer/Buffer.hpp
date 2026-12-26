@@ -1,7 +1,7 @@
 #pragma once
 
 #include <common.hpp>
-#include "Shader.hpp"
+#include <span>
 
 class Buffer {
 public:
@@ -12,16 +12,18 @@ public:
 
     void read(void* data, usize size, usize offset = 0);
 
-    void write(void* data, usize size, usize offset = 0);
+    void write(const void* data, usize size, usize offset = 0);
+
+    /*
+        Replaces the whole content of the buffer. The buffer grows if
+        it's too small. This doesn't have to wait for the GPU to be
+        done with the previous content.
+    */
+    void replace(const void* data, usize size);
 
     template <typename T>
-    void write(std::span<T> span) {
-        write(span.data(), span.size_bytes());
-    }
-
-    template <typename T>
-    void write(const std::vector<T>& vector) {
-        write(std::span<T>(vector));
+    void replace(const std::vector<T>& vector) {
+        replace(vector.data(), vector.size() * sizeof(T));
     }
 
     inline void bindAs(GLenum binding) {
@@ -33,40 +35,23 @@ public:
     }
 
     inline void bindAsStorageBuffer(u32 binding) {
-        // geode::log::info("SHADER STORAGE BUFFER, {}, {}", binding, byteSizeToString(size));
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, id);
     }
 
-    inline void bindAsStorageBuffer(u32 binding, u32 offset, u32 size) {
-        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, binding, id, offset, size);
-    }
-
-    void* map(i32 type);
-
-    inline void* mapWriteOnly() {
-        return map(GL_WRITE_ONLY);
-    }
-
-    inline void* mapReadWrite() {
-        return map(GL_READ_WRITE);
-    }
-
-    void unmap();
-
-    void flush(usize offset, usize size);
-
 public:
-    static UPtr<Buffer> create(const char* name, usize size, GLenum usage);
+    static UPtr<Buffer> create(const char* name, usize size, GLenum usage, const void* data = nullptr);
 
     /*
         Buffer to be written to once by the CPU
         and used by the GPU
     */
-    inline static UPtr<Buffer> createStaticDraw(const char* name, void* data, usize size) {
-        auto ret = create(name, size, GL_STATIC_DRAW);
-        if (data)
-            ret->write(data, size);
-        return ret;
+    inline static UPtr<Buffer> createStaticDraw(const char* name, const void* data, usize size) {
+        return create(name, size, GL_STATIC_DRAW, data);
+    }
+
+    template <typename T>
+    inline static UPtr<Buffer> createStaticDraw(const char* name, const std::vector<T>& vector) {
+        return createStaticDraw(name, vector.data(), vector.size() * sizeof(T));
     }
 
     /*
@@ -78,24 +63,14 @@ public:
     }
 
     /*
-        Buffer to be written to many times repeatedly by the GPU
-        and used by the CPU
+        Buffer to be written to and read from by the GPU exclusively
     */
-    inline static UPtr<Buffer> createDynamicCopy(const char* name, usize size) {
+    inline static UPtr<Buffer> createGPUExclusive(const char* name, usize size) {
         return create(name, size, GL_DYNAMIC_COPY);
     }
 
-    /*
-        Buffer to be written to and read from by the GPU exclusively
-    */
-    static UPtr<Buffer> createGPUExclusive(const char* name, usize size) {
-        return create(name, size, GL_DYNAMIC_DRAW); // GL_DYNAMIC_DRAW for now
-    }
-
 private:
-    const char* name;
     usize size = 0;
     u32 id = 0;
-    bool shouldMap = true;
-    u8* mappedData = nullptr;
+    GLenum usage = 0;
 };

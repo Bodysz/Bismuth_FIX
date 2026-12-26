@@ -9,36 +9,30 @@
 
 using namespace geode::prelude;
 
-class PreDrawNode : public CCNode {
-public:
-    inline PreDrawNode(OverdrawView* view)
-        : view(view) {}
-
-    void draw() override {
-        if (view) view->predraw();
-    }
-
-private:
-    OverdrawView* view;
-};
-
 static OverdrawView* instance = nullptr;
 
+void PreDrawNode::draw() {
+    if (view) view->predraw();
+}
+
 OverdrawView::~OverdrawView() {
-    if (preDrawNode)
+    if (preDrawNode) {
+        preDrawNode->removeView();
         preDrawNode->release();
+    }
     if (label)
-        label->retain();
-    instance = nullptr;
+        label->release();
+    if (stencilTexture != 0)
+        glDeleteTextures(1, &stencilTexture);
+    if (instance == this)
+        instance = nullptr;
 }
 
 bool OverdrawView::init() {
-    if (instance)
+    if (!CCNode::init())
         return false;
-    
+
     preDrawNode = new PreDrawNode(this);
-    preDrawNode->autorelease();
-    preDrawNode->retain();
 
     label = CCLabelBMFont::create("", "chatFont.fnt");
     label->retain();
@@ -64,7 +58,6 @@ void OverdrawView::predraw() {
     glStencilFunc(GL_ALWAYS, 0, 0);
     glStencilOp(GL_KEEP, GL_INCR, GL_INCR);
     // glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-    stencilEnabled = true;
 }
 
 void OverdrawView::draw() {

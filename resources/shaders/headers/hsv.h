@@ -1,88 +1,161 @@
 struct PackedHSV {
-    uint hueAndFlags;
-    uint satAndVal;
+    // From -180 to 180
+    float hue;
+    float saturation;
+    float brightness;
+    uint flags;
 
 #ifdef __cplusplus
     auto operator<=>(const PackedHSV&) const = default;
 #endif
 };
 
-#define HSV_SAT_ADD  0x20000000
-#define HSV_VAL_ADD  0x10000000
+#define HSV_SAT_ADD 0x1u
+#define HSV_VAL_ADD 0x2u
 
 #ifdef GLSL
 
-// FIXME: The HSV conversion may be incorrect
-// Credits to sam hocevar for the following two functions
-vec3 rgb2hsv(vec3 c) {
-    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
-    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
-    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
-    float d = q.x - min(q.w, q.y);
-    float e = 1.0e-10;
-    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+/*
+    Colors go from 0 to 255 in here and never have anything after the decimal
+    point. The game rounds them down after every single step, so the only way to
+    end up with the same color is to do the same calculations in the same order.
+*/
+
+// The game uses doubles for some of it
+#ifdef GL_ARB_gpu_shader_fp64
+#define real double
+#else
+#define real float
+#endif
+
+// The game stores this one as a float
+const float SECTORS_PER_DEGREE = 0.01666666753590107;
+// Saturation and brightness never get lower than this
+const float MIN_HSV_VALUE = 0.0001;
+
+vec3 unpackColor(uint color) {
+    return vec3(color & 0xffu, (color >> 8) & 0xffu, (color >> 16) & 0xffu);
 }
 
-vec3 hsv2rgb(vec3 c) {
-    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
-    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
-    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+uint packColor(vec3 color, float opacity) {
+    uvec4 values = uvec4(color, opacity);
+    return values.r | (values.g << 8) | (values.b << 16) | (values.a << 24);
 }
 
-struct HSVStruct {
-    float hue;
-    float sat;
-    float val;
-    bool satAdd;
-    bool valAdd;
-};
-
-vec4 applyHSVStruct(HSVStruct hsvValue, vec4 color) {
-    vec3 hsv = rgb2hsv(color.rgb);
-
-    hsv.x = mod(hsv.x + hsvValue.hue, 1.0);
-
-    if (hsvValue.satAdd)
-        hsv.y += hsvValue.sat;
-    else
-        hsv.y *= hsvValue.sat;
-
-    if (hsvValue.valAdd)
-        hsv.z += hsvValue.val;
-    else
-        hsv.z *= hsvValue.val;
-
-    hsv.y = clamp(hsv.y, 0.0, 1.0);
-    hsv.z = clamp(hsv.z, 0.0, 1.0);
-    return vec4(hsv2rgb(hsv), color.a);
+// Moves the first color towards the second one
+vec3 mixColors(vec3 first, vec3 second, float amount) {
+    precise vec3 difference = (second - first) * amount;
+    precise vec3 result     = difference + first;
+    return trunc(result);
 }
 
-HSVStruct readHSV(PackedHSV packedHsv) {
-    HSVStruct hsv;
-    hsv.hue = unpackHalf2x16(packedHsv.hueAndFlags).x / 360.0;
-
-    vec2 satAndVal = unpackHalf2x16(packedHsv.satAndVal);
-    hsv.sat = satAndVal.x;
-    hsv.val = satAndVal.y;
-
-    hsv.satAdd = (packedHsv.hueAndFlags & HSV_SAT_ADD) != 0;
-    hsv.valAdd = (packedHsv.hueAndFlags & HSV_VAL_ADD) != 0;
-
-    return hsv;
+real limitHSVValue(real value) {
+    value = min(value, real(1.0));
+    return value < real(MIN_HSV_VALUE) ? real(MIN_HSV_VALUE) : value;
 }
 
-vec4 applyHSV(PackedHSV hsvValue, vec4 color) {
-    return applyHSVStruct(readHSV(hsvValue), color);
+vec3 applyHSV(PackedHSV hsv, vec3 color) {
+    if (hsv.hue == 0.0 && hsv.saturation == 1.0 && hsv.brightness == 1.0 && hsv.flags == 0u)
+        return color;
+
+    precise vec3 scaled = color * 0.0039215689;
+    real red   = scaled.r;
+    real green = scaled.g;
+    real blue  = scaled.b;
+
+    //// FROM RGB TO HSV ////
+    precise real brightness = max(max(red, green), blue);
+    precise real range      = brightness - min(min(red, green), blue);
+    precise real saturation = 0.0;
+    precise real hue        = -1.0;
+
+    if (brightness > 0.0) {
+        saturation = range / brightness;
+
+        if (range == 0.0)
+            hue = 0.0;
+        else if (red >= brightness)
+            hue = (green - blue) / range;
+        else if (green >= brightness)
+            hue = (blue - red) / range + 2.0;
+        else
+            hue = (red - green) / range + 4.0;
+
+        hue = hue * 60.0;
+        if (hue < 0.0)
+            hue = hue + 360.0;
+    }
+
+    //// APPLY THE CHANGES ////
+    if (hsv.hue != 0.0) {
+        hue = hue + hsv.hue;
+        if (hue < 0.0)
+            hue = hue + 360.0;
+        else if (hue > 360.0)
+            hue = real(int(hue) % 360);
+    }
+
+    saturation = (hsv.flags & HSV_SAT_ADD) != 0u ? saturation + hsv.saturation : saturation * hsv.saturation;
+    brightness = (hsv.flags & HSV_VAL_ADD) != 0u ? brightness + hsv.brightness : brightness * hsv.brightness;
+    saturation = limitHSVValue(saturation);
+    brightness = limitHSVValue(brightness);
+
+    //// FROM HSV TO RGB ////
+    if (hue >= 360.0)
+        hue = 0.0;
+    hue = hue * SECTORS_PER_DEGREE;
+
+    int sector = int(hue);
+    precise real rest    = hue - real(sector);
+    precise real lowest  = (1.0 - saturation) * brightness;
+    precise real falling = (1.0 - rest * saturation) * brightness;
+    precise real rising  = (1.0 - (1.0 - rest) * saturation) * brightness;
+
+    switch (sector) {
+    case 0:  red = brightness; green = rising;     blue = lowest;     break;
+    case 1:  red = falling;    green = brightness; blue = lowest;     break;
+    case 2:  red = lowest;     green = brightness; blue = rising;     break;
+    case 3:  red = lowest;     green = falling;    blue = brightness; break;
+    case 4:  red = rising;     green = lowest;     blue = brightness; break;
+    default: red = brightness; green = lowest;     blue = falling;    break;
+    }
+
+    // Colors that end up out of range overflow
+    return vec3(ivec3(int(red * 255.0), int(green * 255.0), int(blue * 255.0)) & 0xff);
 }
 
-HSVStruct getMultipliedHSV(HSVStruct hsv, float factor) {
-    HSVStruct ret;
-    ret.hue = hsv.hue * factor;
-    ret.sat = hsv.satAdd ? hsv.sat * factor : hsv.sat * factor + (1.f - factor);
-    ret.val = hsv.valAdd ? hsv.val * factor : hsv.val * factor + (1.f - factor);
-    ret.satAdd = hsv.satAdd;
-    ret.valAdd = hsv.valAdd;
-    return ret;
+PackedHSV getMultipliedHSV(PackedHSV hsv, float factor) {
+    precise float rest       = 1.0 - factor;
+    precise float saturation = hsv.saturation * factor;
+    precise float brightness = hsv.brightness * factor;
+
+    if ((hsv.flags & HSV_SAT_ADD) == 0u)
+        saturation = saturation + rest;
+    if ((hsv.flags & HSV_VAL_ADD) == 0u)
+        brightness = brightness + rest;
+
+    return PackedHSV(hsv.hue * factor, saturation, brightness, hsv.flags);
+}
+
+// What the 'lighter' color channel does to a color
+vec3 getLighterColor(vec3 color) {
+    return applyHSV(PackedHSV(0.0, 0.65, 0.15, HSV_VAL_ADD), color);
+}
+
+/*
+    The opacity is already a part of the color when it gets drawn. This has
+    to be the closest possible number to the opacity divided by 255, which
+    a graphics card doesn't guarantee for a regular division.
+*/
+vec3 premultiplyColor(vec3 color, float opacity) {
+    const float INVERSE = 1.0 / 255.0;
+
+    precise float factor = opacity * INVERSE;
+    precise float error  = fma(-factor, 255.0, opacity);
+    factor = fma(error, INVERSE, factor);
+
+    precise vec3 result = color * factor;
+    return trunc(result);
 }
 
 #endif

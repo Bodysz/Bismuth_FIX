@@ -1,200 +1,257 @@
 #pragma once
 
-#include <Geode/binding/GameObject.hpp>
+#include <Geode/Geode.hpp>
 #include <common.hpp>
-#include "Geode/cocos/sprite_nodes/CCSpriteBatchNode.h"
-#include "ObjectBatch.hpp"
-#include "ObjectUtils.hpp"
-#include "OverdrawView.hpp"
-#include "Shader.hpp"
+#include <map>
+#include "AreaEffects.hpp"
+#include "BatchNodeTable.hpp"
+#include "Buffer.hpp"
 #include "DebugText.hpp"
 #include "DifferenceMode.hpp"
 #include "GroupManager.hpp"
-#include "ObjectBatchNode.hpp"
-#include <unordered_map>
+#include "LiveSprites.hpp"
+#include "ObjectClassifier.hpp"
+#include "ObjectSet.hpp"
+#include "Shader.hpp"
+#include "SpriteStore.hpp"
+#include "TriggerTracker.hpp"
+#include "VisibleArea.hpp"
+#include "../utils/GPUTimer.hpp"
+#include "../utils/LoadingTimes.hpp"
 
-using namespace geode;
+class Renderer;
 
-PackedHSV packHSV(const cocos2d::ccHSVValue& hsv);
-
-struct TriggerStatistics {
-    usize moveTriggerApplyCount = 0;
-    usize rotateTriggerApplyCount = 0;
-    usize followTriggerApplyCount = 0;
-};
-
-class Renderer : public cocos2d::CCNode {
-private:
-    inline Renderer()
-        : objectBatch(*this), groupManager(*this), differenceMode(*this) {}
-    ~Renderer() override;
-
-    bool init(PlayLayer* layer, cocos2d::CCArray* objects);
-
-    void generateBatchNodes();
-
-    void terminate();
-
-    void prepareShaderUniforms();
-
-    void prepareColorChannelBuffer();
-
-    void generateObjectInfoBuffer(std::vector<GameObject*>& objects);
-
-    ObjectInfo generateObjectInfoFromObject(GameObject* object);
+/*
+    Every batch node of the game has a node like this right
+    after it, which draws everything that would be in there.
+*/
+class RendererBatchNode : public cocos2d::CCNode {
+public:
+    static RendererBatchNode* create(Renderer* renderer, cocos2d::CCSpriteBatchNode* original, u8 index);
 
     void draw() override;
 
-    void finish();
+    inline cocos2d::CCSpriteBatchNode* getOriginal() const { return original; }
 
-    void updateDebugText();
+    // Nothing gets drawn after this
+    inline void removeRenderer() { renderer = nullptr; }
 
-    void bindCullingComputeShaderBuffers();
+private:
+    Renderer* renderer = nullptr;
+    cocos2d::CCSpriteBatchNode* original = nullptr;
+    u8 index = 0;
+};
 
-    void predictBlendingStates();
-
-    void fetchBlendingStates();
-
-    friend class FinishNode;
-    friend class ObjectBatch;
-
+class Renderer : public cocos2d::CCNode {
 public:
+    ~Renderer() override;
+
+    // Returns nullptr if the level can't be drawn by the renderer
+    static Renderer* create(PlayLayer* layer);
+
+    /*
+        Returns the current renderer. If the game
+        is not in a PlayLayer, this returns nullptr.
+    */
+    static Renderer* get();
+
+    // Only returns the current renderer if it belongs to this layer
+    static Renderer* get(cocos2d::CCNode* layer);
+
     void update(float dt) override;
 
-    cocos2d::CCSpriteBatchNode* getSpriteBatchNodeWithLayerId(LayerKey id);
+    // Has to be called every time the level restarts
+    void reset();
 
-    inline bool isColorChannelBlending(i32 channel) {
-        return colorChannelsIsBlending[channel];
+    /*
+        Restarting a level takes long if it has a lot of objects, because
+        every single one of them gets put back to where it was. This only
+        leaves the ones that could have changed until it's done.
+    */
+    template <typename F>
+    void restartLevel(F&& restart) {
+        auto objects = layer->m_objects;
+        if (remainingObjects)
+            layer->m_objects = remainingObjects;
+
+        restart();
+
+        layer->m_objects = objects;
+        areaEffects.shuffleVariance();
     }
 
-    inline cocos2d::CCTexture2D* getSpriteSheetTexture(SpriteSheet sheet) {
-        if ((i32)sheet < 0 || (i32)sheet >= (i32)SpriteSheet::COUNT)
-            return nullptr;
-        return spriteSheets[(i32)sheet];
-    }
+    void drawBatchNode(cocos2d::CCSpriteBatchNode* original, u8 index);
 
-    inline PlayLayer* getPlayLayer() {
-        return layer;
-    }
+    // Removes objects that are drawn by the GPU from the active objects
+    void filterActiveObjects();
 
-    inline usize getObjectIndex(GameObject* object) {
-        return objectIndicies[object];
-    }
+    // Resets the size of objects if they are not supposed to pulse
+    void stopObjectPulse();
 
-    inline bool isEnabled() { return enabled; }
-
-    inline DifferenceMode* getDifferenceMode() {
-        if (!differenceModeEnabled) return nullptr;
-        return &differenceMode;
-    }
-
-    inline void toggleDebugText() {
-        debugTextEnabled = !debugTextEnabled;
-    }
-
-    inline bool isDifferenceModeEnabled() const { return differenceModeEnabled; }
-    inline void setDifferenceModeEnabled(bool enabled) {    
-        if (!useOptimizations())
-            differenceModeEnabled = enabled;
-    }
-
-    inline bool isDebugToolsEnabled() const { return debugToolsEnabled; }
-
-    inline bool isPaused() {
-        return layer->m_isPaused;
-    }
-
-    inline ObjectBatch& getObjectBatch() { return objectBatch; }
-
-    inline Shader* getCullingComputeShader() const { return cullingComputeShader.get(); }
-    inline Shader* getDrawingShader() const { return shader.get(); }
-
-    bool useOptimizations();
+    // The level disappears when leaving it in some cases
+    void hideBatchNodes();
 
     void setEnabled(bool enabled);
 
+    inline bool isEnabled() const { return enabled; }
+
+    inline PlayLayer* getPlayLayer() const { return layer; }
     inline GroupManager& getGroupManager() { return groupManager; }
+    inline TriggerTracker& getTriggerTracker() { return triggerTracker; }
+    inline AreaEffects& getAreaEffects() { return areaEffects; }
+    inline SpriteStore& getSpriteStore() { return spriteStore; }
+    inline const BatchNodeTable& getNodeTable() const { return nodeTable; }
 
-    inline const ColorChannelBlendStates& getColorChannelBlendStates() const { return colorChannelsIsBlending; }
+    inline float getGameTimer() const { return gameTimer; }
 
-    inline const std::set<ColorChannelBlendStates>& getPredictedObjectBlendStates() const { return predictedObjectBlendStates; }
-    
-    inline TriggerStatistics& getTriggerStatistics() {
-        if (!triggerStatistics) triggerStatistics = TriggerStatistics {};
-        return triggerStatistics.value();
+    //// DEBUGGING ////
+
+    inline bool isDebugToolsEnabled() const { return debugToolsEnabled; }
+
+    inline DifferenceMode* getDifferenceMode() {
+        return differenceModeEnabled ? &differenceMode : nullptr;
     }
 
-    void reset();
+    inline bool isDifferenceModeEnabled() const { return differenceModeEnabled; }
+    void setDifferenceModeEnabled(bool enabled);
 
-    inline void setDebugTextEntry(const char* name, std::string value) {
-        debugTextEntries[name] = value;
-    }
+    void toggleDebugText();
 
-public:
-    static Ref<Renderer> create(PlayLayer* layer, cocos2d::CCArray* objects);
+    inline DebugText* getDebugText() const { return debugText; }
 
-    /**
-     * Returns the current renderer. If the game
-     * is not in a PlayLayer. This returns nullptr.
-     */
-    static Ref<Renderer> get();
+    // The part of the level that is on screen
+    inline const VisibleArea& getVisibleArea() const { return firstVisibleArea; }
 
-public:
-    float audioScale;
-    float gameTimer = 0.0;
+private:
+    Renderer(PlayLayer* layer);
+
+    bool init() override;
+
+    bool checkOpenGLSupport();
+
+    void addObjects(LoadingTimes& times);
+
+    void createBatchNodes();
+
+    // Finds the colors that depend on whether a portal or its back is found first
+    void findPortalColors();
+
+    // Finds the color channels that could start or stop blending
+    void findVariableChannels();
+
+    ChannelSet getBlendingChannels(GJEffectManager* effectManager) const;
+
+    /*
+        Prepares everything to be drawn. This happens right before the
+        first batch node is drawn, so that the camera is always up to date.
+    */
+    glm::dvec2 getCameraCenter() const;
+
+    void prepareFrame(const kmMat4& mvp);
+
+    /*
+        Shaders can leave out some of the layers. These are not drawn into
+        the same image as the other ones, so they show less of the level.
+    */
+    void includeVisibleArea(const kmMat4& mvp);
+
+    // Finds everything that is in the visible area
+    void cullSprites();
+
+    // Keeps track of what mirror portals are doing to the objects
+    void updateMirrorState();
+
+    void updateWhitePortals();
+
+    void updateBlendingChannels();
+
+    void updateColorChannels();
+
+    void updateGameState();
+
+    void updateEnterEffects();
+
+    void updateDebugText();
 
 private:
     PlayLayer* layer;
 
     bool enabled = false;
-    bool debugTextEnabled = false;
     bool debugToolsEnabled = false;
     bool disableObjectPulse = false;
+    bool debugTextEnabled = false;
+    bool differenceModeEnabled = false;
 
-    std::set<i32> usedColorChannels;
+    double gameTimer = 0.0;
 
-    std::map<std::string, std::string> debugTextEntries;
+    // Whether the game has changed something since the last time it was drawn
+    bool isOutdated = true;
+    u32 lastDirectorFrame = 0;
 
-    u64 rendererStartTime = 0;
+    // Only counts the ones where the game has updated its objects
+    u32 frame = 2;
+    bool isNewFrame = false;
 
-    std::unordered_map<GameObject*, usize> objectIndicies;
-
-    glm::vec2 cameraCenterPos;
-
-    std::set<cocos2d::CCSpriteBatchNode*> vanillaBatchNodes;
-    std::vector<ObjectBatchNode*> batchNodes;
-
-    float fpsUpdateTimer = 0.0f;
-
-    cocos2d::CCTexture2D* spriteSheets[(i32)SpriteSheet::COUNT] = { nullptr };
-
-    std::set<ColorChannelBlendStates> predictedObjectBlendStates;
-
-    ColorChannelBlendStates colorChannelsIsBlending;
-
-    DebugText* debugText;
-
-    std::optional<TriggerStatistics> triggerStatistics;
-
-    GPUTimer renderingTimer { "Rendering time" };
-
+    // The order matters here
+    BatchNodeTable nodeTable;
     GroupManager groupManager;
+    LiveSprites liveSprites;
+    SpriteStore spriteStore;
+    TriggerTracker triggerTracker;
+    AreaEffects areaEffects;
 
-    ObjectBatch objectBatch;
-    UPtr<Shader> shader = nullptr;
-    UPtr<Shader> basicShader = nullptr;
-    UPtr<Shader> cullingComputeShader = nullptr;
+    ObjectSet gpuObjects;
+    u32 reducedObjectCount = 0;
 
-    ColorChannelBuffer* colorChannelBuffer;
-    UPtr<Buffer> colorChannelBufferObject = nullptr;
+    // The number that every color key of a portal has in the shader
+    std::unordered_map<i32, u32> portalColors;
+    u32 whitePortals = 0;
 
-    UPtr<Buffer> objectInfoBuffer = nullptr;
+    // Whether there has been an enter effect that moves or scales up objects in this attempt
+    bool hadMovingObjects  = false;
+    bool hadGrowingObjects = false;
 
-    GameStateBuffer gameState;
+    // Same as 'u_mirrorState' in the shader
+    u32 mirrorState   = 0;
+    u32 mirrorAttempt = 0;
+
+    // Everything that isn't entirely up to the GPU
+    geode::Ref<cocos2d::CCArray> remainingObjects = nullptr;
+
+    std::vector<geode::Ref<RendererBatchNode>> batchNodes;
+
+    std::vector<i32> usedChannels;
+    ChannelSet blendingChannels;
+    ChannelSet variableChannels;
+
+    UPtr<Shader> chunkCullingShader = nullptr;
+    UPtr<Shader> cullingShader = nullptr;
+    UPtr<Shader> drawingShader = nullptr;
+    i32 mvpLocation = -1;
+    i32 directQuadStartLocation = -1;
+
+    // What can be seen of the first layer that gets drawn
+    VisibleArea firstVisibleArea;
+    kmMat4 preparedMVP = {};
+
+    // How much more there is to see of the other ones
+    glm::vec4 includedExcess = glm::vec4(0.0f);
+    glm::vec4 neededExcess   = glm::vec4(0.0f);
+
+    // What the drawing shader has been told the last time
+    kmMat4 currentMVP = {};
+    i32 currentDirectQuadStart = INT32_MIN;
+
+    u32 vertexArray = 0;
+
+    ColorChannelBuffer colorChannels = {};
+    ColorChannelBuffer uploadedColorChannels = {};
+    UPtr<Buffer> colorChannelBuffer = nullptr;
+
+    GameStateBuffer gameState = {};
     UPtr<Buffer> gameStateBuffer = nullptr;
 
-    bool differenceModeEnabled = false;
+    DebugText* debugText = nullptr;
     DifferenceMode differenceMode;
-
-    i64 renderedGameObjectCount;
+    GPUTimer cullingTimer { "Culling time" };
 };

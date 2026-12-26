@@ -1,5 +1,8 @@
+#pragma once
+
 #include <common.hpp>
-#include "Buffer.hpp"
+#include <optional>
+#include "DifferenceReport.hpp"
 #include "Shader.hpp"
 
 class Renderer;
@@ -10,16 +13,27 @@ public:
     inline DifferenceMode(Renderer& renderer)
         : renderer(renderer) {}
 
-    /*
-    void drawSceneHook1();
-    void drawSceneHook2();
-    void drawSceneHook3();
-    void drawSceneHook4();
-    */
-
     void drawSceneHook();
 
+    // Without the backdrop, everything that is the same is completely black
+    inline void toggleBackdrop() { hasBackdrop = !hasBackdrop; }
+
+    // Writes the report, a new one is made the next time
+    inline void finish() { report.reset(); }
+
 private:
+    struct Framebuffer {
+        u32 id = 0;
+        u32 texture = 0;
+        u32 depthStencil = 0;
+    };
+
+    static Framebuffer createFramebuffer(u32 width, u32 height);
+    static void destroyFramebuffer(Framebuffer& framebuffer);
+
+    void drawScene(const Framebuffer& framebuffer);
+    void updateReport();
+
     void prepare(u32 width, u32 height);
 
     void destroyFramebuffers();
@@ -29,18 +43,14 @@ private:
 
     float intensity = 5.0;
     float backdropIntensity = 0.2;
+    bool hasBackdrop = true;
 
-    cocos2d::CCSize lastSize = { -1.0, -1.0 };
+    u32 width = 0;
+    u32 height = 0;
 
-    i32 prevFramebuffer;
-    bool rendererPrevEnabled;
-    bool prevPaused;
-
-    u32 vanillaTexture = 0;
-    u32 vanillaFramebuffer = 0;
-
-    u32 bismuthTexture = 0;
-    u32 bismuthFramebuffer = 0;
+    Framebuffer vanillaFrame;
+    Framebuffer bismuthFrame;
 
     UPtr<Shader> shader = nullptr;
+    std::optional<DifferenceReport> report;
 };

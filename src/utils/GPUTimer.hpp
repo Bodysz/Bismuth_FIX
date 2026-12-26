@@ -3,6 +3,8 @@
 #include <common.hpp>
 #include <profiler.hpp>
 
+#ifdef PROFILER_ENABLED
+
 class GPUTimer {
 public:
     inline GPUTimer(const char* name)
@@ -33,7 +35,19 @@ public:
     inline i64 getTime() const { return time; }
 
 private:
-    i64 time;
+    i64 time = 0;
     const char* name;
     u32 queryObject;
 };
+
+#else
+
+class GPUTimer {
+public:
+    inline GPUTimer(const char*) {}
+
+    inline void start() {}
+    inline void stop() {}
+};
+
+#endif

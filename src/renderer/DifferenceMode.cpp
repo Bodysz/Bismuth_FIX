@@ -1,8 +1,4 @@
-#include "Geode/cocos/CCDirector.h"
-#include "Geode/cocos/platform/win32/CCGL.h"
 #include "Renderer.hpp"
-#include <Geode/binding/Standalones.hpp>
-#include <cstddef>
 
 using namespace geode::prelude;
 
@@ -10,111 +6,147 @@ DifferenceMode::~DifferenceMode() {
     destroyFramebuffers();
 }
 
+void DifferenceMode::drawScene(const Framebuffer& framebuffer) {
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    kmGLPushMatrix();
+    CCDirector::get()->getRunningScene()->visit();
+    kmGLPopMatrix();
+}
+
 void DifferenceMode::drawSceneHook() {
-    auto currentSize = CCDirector::get()->getOpenGLView()->getWindowedSize();
+    // The level could be gone after drawing the scene
+    Ref<Renderer> keepAlive = &renderer;
 
-    if (lastSize != currentSize) {
-        prepare(currentSize.width, currentSize.height);
-        lastSize = currentSize;
-    }
+    // The size of the window is not always the same as the one the game draws with
+    std::array<i32, 4> viewport;
+    glGetIntegerv(GL_VIEWPORT, viewport.data());
+    u32 viewportWidth  = std::max(viewport[0] + viewport[2], 1);
+    u32 viewportHeight = std::max(viewport[1] + viewport[3], 1);
 
-    bool prevEnabled = renderer.isEnabled();
+    if (width != viewportWidth || height != viewportHeight)
+        prepare(viewportWidth, viewportHeight);
+
+    i32 screenFramebuffer = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &screenFramebuffer);
 
     renderer.setEnabled(false);
-    glBindFramebuffer(GL_FRAMEBUFFER, vanillaFramebuffer);
-    glClear(GL_COLOR_BUFFER_BIT);
-    kmGLPushMatrix();
-    CCDirector::get()->getRunningScene()->visit();
-    kmGLPopMatrix();
-
-    if (!Renderer::get())
-        return;
-    
+    drawScene(vanillaFrame);
     renderer.setEnabled(true);
-    glBindFramebuffer(GL_FRAMEBUFFER, bismuthFramebuffer);
-    glClear(GL_COLOR_BUFFER_BIT);
-    kmGLPushMatrix();
-    CCDirector::get()->getRunningScene()->visit();
-    kmGLPopMatrix();
+    drawScene(bismuthFrame);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    updateReport();
 
-    if (!Renderer::get())
-        return;
+    glBindFramebuffer(GL_FRAMEBUFFER, screenFramebuffer);
 
     storeVAO();
 
-    shader->use();
-    shader->setTexture(shader->location("u_vanillaFrame"), 0, vanillaTexture);
-    shader->setTexture(shader->location("u_bismuthFrame"), 1, bismuthTexture);
-    shader->setFloat("u_intensity", intensity);
-    shader->setFloat("u_backdropIntensity", backdropIntensity);
+    // The game remembers which textures are in use
+    ccGLBindTexture2DN(1, bismuthFrame.texture);
+    ccGLBindTexture2DN(0, vanillaFrame.texture);
+    glActiveTexture(GL_TEXTURE0);
 
-    ccGLBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    shader->use();
+    shader->setInt("u_vanillaFrame", 0);
+    shader->setInt("u_bismuthFrame", 1);
+    shader->setFloat("u_intensity", intensity);
+    shader->setFloat("u_backdropIntensity", hasBackdrop ? backdropIntensity : 0.0f);
+
+    ccGLBlendFunc(GL_ONE, GL_ZERO);
     drawFullscreenQuad();
 
     restoreVAO();
 
+    auto debugText = renderer.getDebugText();
+    debugText->setVisible(true);
+    kmGLPushMatrix();
+    debugText->visit();
+    kmGLPopMatrix();
+    debugText->setVisible(false);
+
     CCDirector::get()->getOpenGLView()->swapBuffers();
 }
 
-static u32 createFramebufferTexture(u32 width, u32 height) {
-    u32 texture;
-    glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRRORED_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_MIRRORED_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    return texture;
+void DifferenceMode::updateReport() {
+    if (!report)
+        report.emplace(renderer);
+
+    // Nothing changes while the game is paused
+    if (renderer.getPlayLayer()->m_isPaused || !report->isDue())
+        return;
+
+    auto readFrame = [&](const Framebuffer& framebuffer) {
+        std::vector<u8> pixels((usize)width * height * 4);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        return pixels;
+    };
+
+    report->add(readFrame(vanillaFrame), readFrame(bismuthFrame), width, height);
 }
 
-static u32 createColorFramebuffer(u32 colorTextureAttachment) {
-    u32 fb;
-    glGenFramebuffers(1, &fb);
-    glBindFramebuffer(GL_FRAMEBUFFER, fb);
-    glBindTexture(GL_TEXTURE_2D, colorTextureAttachment);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTextureAttachment, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    return fb;
+DifferenceMode::Framebuffer DifferenceMode::createFramebuffer(u32 width, u32 height) {
+    Framebuffer ret;
+
+    glGenTextures(1, &ret.texture);
+    ccGLBindTexture2D(ret.texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    // Nodes that clip their content need a stencil buffer
+    glGenRenderbuffers(1, &ret.depthStencil);
+    glBindRenderbuffer(GL_RENDERBUFFER, ret.depthStencil);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+
+    glGenFramebuffers(1, &ret.id);
+    glBindFramebuffer(GL_FRAMEBUFFER, ret.id);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ret.texture, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ret.depthStencil);
+    return ret;
+}
+
+void DifferenceMode::destroyFramebuffer(Framebuffer& framebuffer) {
+    if (framebuffer.id)           glDeleteFramebuffers(1, &framebuffer.id);
+    if (framebuffer.texture)      ccGLDeleteTexture(framebuffer.texture);
+    if (framebuffer.depthStencil) glDeleteRenderbuffers(1, &framebuffer.depthStencil);
+    framebuffer = {};
 }
 
 void DifferenceMode::prepare(u32 width, u32 height) {
-    destroyFramebuffers();
+    i32 previousFramebuffer = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
 
-    vanillaTexture     = createFramebufferTexture(width, height);
-    vanillaFramebuffer = createColorFramebuffer(vanillaTexture);
-    bismuthTexture     = createFramebufferTexture(width, height);
-    bismuthFramebuffer = createColorFramebuffer(bismuthTexture);
+    destroyFramebuffers();
+    vanillaFrame = createFramebuffer(width, height);
+    bismuthFrame = createFramebuffer(width, height);
+    this->width  = width;
+    this->height = height;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, previousFramebuffer);
 
     if (!shader)
         shader = Shader::create("fullscreen.vert", "differenceMode.frag");
 }
 
 void DifferenceMode::destroyFramebuffers() {
-    if (vanillaFramebuffer) glDeleteFramebuffers(1, &vanillaFramebuffer);
-    if (bismuthFramebuffer) glDeleteFramebuffers(1, &bismuthFramebuffer);
-    if (vanillaTexture) glDeleteTextures(1, &vanillaTexture);
-    if (bismuthTexture) glDeleteTextures(1, &bismuthTexture);
-    vanillaFramebuffer = 0;
-    bismuthFramebuffer = 0;
-    vanillaTexture = 0;
-    bismuthTexture = 0;
+    destroyFramebuffer(vanillaFrame);
+    destroyFramebuffer(bismuthFrame);
+}
+
+static DifferenceMode* getActiveMode() {
+    auto renderer = Renderer::get();
+    return renderer ? renderer->getDifferenceMode() : nullptr;
 }
 
 #include <Geode/modify/CCDirector.hpp>
 class $modify(DifferenceModeCCDirector, CCDirector) {
     void drawScene() {
-        DifferenceMode* diffMode = nullptr;
-        auto renderer = Renderer::get();
-        if (renderer)
-            diffMode = renderer->getDifferenceMode();
-
-        if (!diffMode) {
-            CCDirector::drawScene();
-            return;
-        }
+        if (!getActiveMode())
+            return CCDirector::drawScene();
 
         calculateDeltaTime();
         if (!m_bPaused)
@@ -123,9 +155,14 @@ class $modify(DifferenceModeCCDirector, CCDirector) {
             setNextScene();
         m_uTotalFrames++;
 
+        // The level could have been closed just now, the next frame will be a normal one
+        auto differenceMode = getActiveMode();
+        if (!differenceMode)
+            return;
+
         auto oldDT = m_fDeltaTime;
         m_fDeltaTime = 0.0f;
-        diffMode->drawSceneHook();
+        differenceMode->drawSceneHook();
         m_fDeltaTime = oldDT;
     }
 };

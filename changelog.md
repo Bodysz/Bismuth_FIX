@@ -1,3 +1,47 @@
+## 1.2.0-alpha
+- Rewrote the renderer, the game now takes care of all the triggers itself
+- Added support for area, advanced follow and follow player Y triggers
+- Added enter effects, edge fading, skewing and mirror portals
+- Area triggers and custom enter effects are now handled by the GPU
+- Animated objects are now drawn by the GPU
+- Added a button to the pause menu, it opens a popup where Bismuth and the debug tools can be turned on and off
+- Removed the warning at the start of every level
+- Fixed particles, animated objects, labels, coins, keys and breakable blocks
+- Fixed rotating objects with a detail color
+- Fixed HSV pulses, pulse order and the lighter color channel
+- Fixed layering issues between objects
+- Fixed decoration disappearing with start positions and checkpoints
+- Fixed the level showing up behind the end screen
+- Fixed objects disappearing near the edges of the screen while the camera is rotated and with some shaders
+- Colors, pulses, HSV and opacity now end up with exactly the same values as in the game
+- Fixed objects being slightly out of place when a group is scaled up a lot or rotated far into a level
+- Fixed objects fading at the edges of the screen in levels that turn enter effects off
+- Fixed objects being too transparent when they have the same group twice
+- Fixed the parts of an object splitting up for a moment at the end of an enter effect
+- Animated objects and black objects now show up again at exactly the same time as in the game
+- Fixed the size and the color of the back of teleport portals
+- Fixed big, scaled and rotated objects fading too early or too late at the edges of the screen
+- Fixed objects staying visible for a moment right outside of the screen
+- Fixed custom enter effects being rotated by one degree
+- Fixed blending being used for blocks that never blend
+- Fixed objects that are rotated by a group staying rotated after a mirror portal
+- Fixed area fade effects while the game is paused
+- Fixed the color of portals and other objects when the back of a portal is on the screen before them
+- Fixed the glow of objects that turn black while they are blending
+- Fixed the opacity of some child sprites being slightly off
+- Fixed a few decoration objects staying visible for too long at the edges of the screen
+- Fixed objects jumping to another enter effect when the level changes it while they are still moving
+- Fixed a crash in difference mode
+- Difference mode now writes down which objects look different, together with images of the worst places
+- Greatly reduced CPU usage and loading times
+- Restarting is faster in levels with a lot of objects
+- Parts of the level that are far away from the screen get skipped in huge levels
+- The transparent parts around all sprites get left out now, the edges of spikes don't look jagged anymore
+- Fixed a lag spike when pressing P
+- Fixed possible crashes when a level is opened before the previous one is gone and in levels with invalid groups
+- Fixed a memory leak when leaving a level
+- Removed the core count setting, OpenCL isn't needed anymore
+
 ## 1.1.1-alpha
 - Optimized scale trigger logic
 - Fixed lag frames caused by blending changes by predicting them

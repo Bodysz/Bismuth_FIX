@@ -5,7 +5,11 @@ for maximum performance.
 
 Currently experimental
 
-You can try the latest builds from the discord server: https://discord.gg/MDbQt3w8HC
+This is a modified version of [IliasHDZ's Bismuth](https://github.com/IliasHDZ/Bismuth)
+by BodSZN, started from 1.1.1-alpha in December 2026. What changed is in
+[changelog.md](changelog.md). There are no builds here, only the source code.
+
+For the original mod, you can try the latest builds from the discord server: https://discord.gg/MDbQt3w8HC
 
 <img src="logo.png" alt="Bismuth logo" width="100"/>
 

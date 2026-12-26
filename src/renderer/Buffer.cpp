@@ -2,96 +2,54 @@
 
 using namespace geode::prelude;
 
+// Nothing else in the game uses this binding point, so there is
+// no need to restore what was bound to it before.
+#define TRANSFER_TARGET GL_COPY_WRITE_BUFFER
+
+// Some drivers don't like empty buffers being bound
+#define MIN_BUFFER_SIZE 256
+
 Buffer::~Buffer() {
-    if (shouldMap) {
-        bindAs(GL_ARRAY_BUFFER);
-        glUnmapBuffer(GL_ARRAY_BUFFER);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-    } else
-        delete[] mappedData;
     glDeleteBuffers(1, &id);
 }
 
 void Buffer::read(void* data, usize size, usize offset) {
-    assert(data != nullptr);
-    assert((offset + size) <= this->size);
+    if (size == 0) return;
 
-    i32 previouslyBoundBuffer;
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &previouslyBoundBuffer);
-
-    glBindBuffer(GL_ARRAY_BUFFER, id);
-    glGetBufferSubData(GL_ARRAY_BUFFER, offset, size, data);
-
-    glBindBuffer(GL_ARRAY_BUFFER, previouslyBoundBuffer);
+    bindAs(TRANSFER_TARGET);
+    glGetBufferSubData(TRANSFER_TARGET, offset, size, data);
 }
 
-void Buffer::write(void* data, usize size, usize offset) {
-    assert(data != nullptr);
-    assert((offset + size) <= this->size);
+void Buffer::write(const void* data, usize size, usize offset) {
+    if (size == 0) return;
 
-    i32 previouslyBoundBuffer;
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &previouslyBoundBuffer);
-
-    glBindBuffer(GL_ARRAY_BUFFER, id);
-    glBufferSubData(GL_ARRAY_BUFFER, offset, size, data);
-
-    glBindBuffer(GL_ARRAY_BUFFER, previouslyBoundBuffer);
+    bindAs(TRANSFER_TARGET);
+    glBufferSubData(TRANSFER_TARGET, offset, size, data);
 }
 
-void* Buffer::map(i32 type) {
-    if (mappedData) return nullptr;
+void Buffer::replace(const void* data, usize size) {
+    if (size == 0) return;
 
-    if (shouldMap) {
-        bindAs(GL_ARRAY_BUFFER);
-        mappedData = (u8*)glMapBuffer(GL_ARRAY_BUFFER, type);
-    } else {
-        mappedData = new u8[size];
-    }
-    return mappedData;
+    if (size > this->size)
+        this->size = std::max(size, this->size * 2);
+
+    bindAs(TRANSFER_TARGET);
+    glBufferData(TRANSFER_TARGET, this->size, nullptr, usage);
+    glBufferSubData(TRANSFER_TARGET, 0, size, data);
 }
 
-void Buffer::unmap() {
-    if (!mappedData) return;
-
-    if (shouldMap) {
-        bindAs(GL_ARRAY_BUFFER);
-        glUnmapBuffer(GL_ARRAY_BUFFER);
-    } else {
-        delete[] mappedData;
-    }
-    mappedData = nullptr;
-}
-
-void Buffer::flush(usize offset, usize size) {
-    if (!mappedData) return;
-
-    if (shouldMap) {
-        bindAs(GL_ARRAY_BUFFER);
-        glFlushMappedBufferRange(GL_ARRAY_BUFFER, offset, size);
-    } else {
-        write(mappedData + offset, size, offset);
-    }
-}
-
-UPtr<Buffer> Buffer::create(const char* name, usize size, GLenum usage) {
-    u32 buffer;
-    glGenBuffers(1, &buffer);
-
-    glObjectLabel(GL_BUFFER, buffer, strlen(name), name);
-
-    i32 previouslyBoundBuffer;
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &previouslyBoundBuffer);
-
-    glBindBuffer(GL_ARRAY_BUFFER, buffer);
-    glBufferData(GL_ARRAY_BUFFER, size, NULL, usage);
-
-    glBindBuffer(GL_ARRAY_BUFFER, previouslyBoundBuffer);
-
+UPtr<Buffer> Buffer::create(const char* name, usize size, GLenum usage, const void* data) {
     auto ret = std::make_unique<Buffer>();
-    ret->name = name;
-    ret->id = buffer;
-    ret->size = size;
-    ret->shouldMap = false;//Mod::get()->getSettingValue<bool>("use_mapped_buffers");
+    ret->size  = std::max<usize>(size, MIN_BUFFER_SIZE);
+    ret->usage = usage;
 
+    glGenBuffers(1, &ret->id);
+    ret->bindAs(TRANSFER_TARGET);
+    glBufferData(TRANSFER_TARGET, ret->size, nullptr, usage);
+
+    if (data && size > 0)
+        glBufferSubData(TRANSFER_TARGET, 0, size, data);
+
+    glObjectLabel(GL_BUFFER, ret->id, strlen(name), name);
     return ret;
 }

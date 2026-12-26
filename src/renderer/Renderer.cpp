@@ -1,722 +1,906 @@
 #include "Renderer.hpp"
-#include "Geode/cocos/CCDirector.h"
-#include "Geode/cocos/kazmath/include/kazmath/mat4.h"
-#include "Geode/cocos/platform/win32/CCGL.h"
-#include "Geode/cocos/robtop/keyboard_dispatcher/CCKeyboardDelegate.h"
-#include "Geode/cocos/sprite_nodes/CCSpriteBatchNode.h"
-#include "GroupManager.hpp"
-#include "HotKey.hpp"
-#include "ObjectBatchNode.hpp"
-#include "SpriteMeshDictionary.hpp"
-#include "ccTypes.h"
-#include "common.hpp"
-#include "glm/fwd.hpp"
-#include <Geode/Enums.hpp>
-#include <Geode/binding/GJBaseGameLayer.hpp>
-#include <Geode/binding/GameObject.hpp>
-#include <Geode/binding/RingObject.hpp>
-#include "profiler.hpp"
-#include "ObjectSorter.hpp"
+#include "LevelReducer.hpp"
+#include "../HotKey.hpp"
+#include "../profiler.hpp"
 
 using namespace geode::prelude;
 
-static Renderer* currentRenderer;
+// Number of storage buffers used by the shaders
+#define CULLING_STORAGE_BUFFER_COUNT 16
+#define DRAWING_STORAGE_BUFFER_COUNT 6
 
-PackedHSV packHSV(const ccHSVValue& hsv) {
-    PackedHSV ret;
+// Used by the game when objects don't pulse
+#define NEUTRAL_AUDIO_SCALE 0.5f
 
-    ret.hueAndFlags = glm::packHalf2x16({hsv.h, 0}) & 0xffff;
+// Objects that scale out get this much bigger
+#define ENTER_SCALE_OUT_ID   4
+#define ENTER_SCALE_OUT_SIZE 1.75f
 
-    if (hsv.absoluteSaturation) ret.hueAndFlags |= HSV_SAT_ADD;
-    if (hsv.absoluteBrightness) ret.hueAndFlags |= HSV_VAL_ADD;
+// Enter effects between these come from a certain direction
+#define FIRST_MOVING_ENTER_ID 5
+#define LAST_MOVING_ENTER_ID  13
 
-    ret.satAndVal = glm::packHalf2x16({hsv.s, hsv.v});
+static bool isMovingEnterEffect(u32 effect) {
+    return effect >= FIRST_MOVING_ENTER_ID && effect <= LAST_MOVING_ENTER_ID;
+}
 
+static Renderer* currentRenderer = nullptr;
+
+//// BATCH NODES ////
+
+RendererBatchNode* RendererBatchNode::create(Renderer* renderer, CCSpriteBatchNode* original, u8 index) {
+    auto ret = new RendererBatchNode;
+    ret->renderer = renderer;
+    ret->original = original;
+    ret->index    = index;
+    ret->autorelease();
     return ret;
 }
 
-Renderer::~Renderer() { terminate(); }
+void RendererBatchNode::draw() {
+    if (renderer)
+        renderer->drawBatchNode(original, index);
+}
 
-class FinishNode : public CCNode {
-public:
-    void draw() {
-        if (currentRenderer)
-            currentRenderer->finish();        
-    }
-};
+//// INITIALIZATION ////
 
-bool Renderer::init(PlayLayer* layer, CCArray* levelObjects) {
-    if (currentRenderer)
-        return false;
-    currentRenderer = this;
-    
+Renderer::Renderer(PlayLayer* layer)
+    : layer(layer),
+      nodeTable(layer),
+      spriteStore(layer, nodeTable, groupManager, liveSprites),
+      triggerTracker(layer, groupManager),
+      areaEffects(layer, groupManager),
+      differenceMode(*this) {}
+
+Renderer::~Renderer() {
+    for (auto& node : batchNodes)
+        node->removeRenderer();
+
+    if (vertexArray)
+        glDeleteVertexArrays(1, &vertexArray);
+
+    if (currentRenderer == this)
+        currentRenderer = nullptr;
+}
+
+Renderer* Renderer::get() {
+    return currentRenderer;
+}
+
+Renderer* Renderer::get(CCNode* layer) {
+    return currentRenderer && currentRenderer->layer == layer ? currentRenderer : nullptr;
+}
+
+static void showFailureNotification() {
+    auto notification = Notification::create(
+        "Failed to initialize Bismuth. Proceeding with Vanilla.",
+        NotificationIcon::Error,
+        5.0f
+    );
+
+    notification->retain();
+
+    CCDirector::get()->getActionManager()->addAction(
+        CCSequence::create(
+            CCDelayTime::create(0.1f),
+            CCCallFunc::create(notification, callfunc_selector(Notification::show)),
+            CCCallFunc::create(notification, callfunc_selector(Notification::release)),
+            nullptr
+        ),
+        notification,
+        false
+    );
+}
+
+Renderer* Renderer::create(PlayLayer* layer) {
+    // The previous level could still be around, it keeps its own renderer until it's gone
+    if (get(layer) || !Mod::get()->getSettingValue<bool>("enabled"))
+        return nullptr;
+
     if (!isOpenGLAtLeastVersion(4, 3)) {
-        Notification::create(
-            "Your device doesn't support the required OpenGL 4.3\nPlease update your drivers",
-            NotificationIcon::Error,
-            5.0f
-        )->show();
-        log::error("Device doesn't support OpenGL 4.3. OpenGL Version: {}", (const char*)glGetString(GL_VERSION));
-        return false;
+        log::error("Device doesn't support OpenGL 4.3. OpenGL version: {}", (const char*)glGetString(GL_VERSION));
+        showFailureNotification();
+        return nullptr;
     }
 
     if (!hasLoadedNewerOpenGLFunctions())
         loadNewerOpenGLFunctions();
 
-    this->layer = layer;
-    
-    auto size = CCDirector::get()->getWinSize();
-
-    if (!Mod::get()->getSettingValue<bool>("enabled"))
-        return false;
-
-    debugToolsEnabled = Mod::get()->getSettingValue<bool>("debug_tools");
-    disableObjectPulse = Mod::get()->getSettingValue<bool>("disable_object_pulse");
-
-    log::info("OpenGL Version: {}", (const char*)glGetString(GL_VERSION));
-
-    i64 value = 0;
-    glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &value);
-    log::info("GL_MAX_SHADER_STORAGE_BLOCK_SIZE: {}", byteSizeToString(value));
-    glGetInteger64v(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &value);
-    log::info("GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS: {}", value);
-
-    const char* fontTexture = GameManager::get()->getFontTexture(GameManager::get()->m_loadedFont);
-
-    auto tcache = cocos2d::CCTextureCache::get();
-    // TODO: Add text sheet
-    spriteSheets[(i32)SpriteSheet::GAME_1]   = tcache->addImage("GJ_GameSheet.png", false);
-    spriteSheets[(i32)SpriteSheet::GAME_2]   = tcache->addImage("GJ_GameSheet02.png", false);
-    spriteSheets[(i32)SpriteSheet::PARTICLE] = tcache->addImage("GJ_ParticleSheet.png", false);
-    spriteSheets[(i32)SpriteSheet::GLOW]     = tcache->addImage("GJ_GameSheetGlow.png", false);
-    spriteSheets[(i32)SpriteSheet::FIRE]     = tcache->addImage("FireSheet_01.png", false);
-    spriteSheets[(i32)SpriteSheet::PIXEL]    = tcache->addImage("PixelSheet_01.png", false);
-    spriteSheets[(i32)SpriteSheet::TEXT]     = tcache->addImage(fontTexture, false);
-
-    SpriteMeshDictionary::loadFromFile("spriteMeshes.json");
-
-    groupManager.initWithObjects(levelObjects);
-
-    ObjectSorter sorter;
-    sorter.initForGameLayer(layer);
-
-    std::vector<GameObject*> objects;
-
-    log::info("Level contains {} object(s)", levelObjects->count());
-    log::info("Sorting objects...");
-    for (auto object : CCArrayExt<GameObject*>(levelObjects)) {
-        if (object == layer->m_anticheatSpike) {
-            DEBUG_LOG("- anti-cheat spike");
-            continue;
-        }
-
-        DEBUG_LOG("- {}, id: {}", (void*)object, object->m_objectID);
-        DEBUG_LOG("  - rotation: {}, {}", object->m_startRotationX, object->m_startRotationY);
-        DEBUG_LOG("  - scale: {}, {}", object->m_startScaleX, object->m_startScaleY);
-        DEBUG_LOG("  - flip: {}, {}", object->m_startFlipX, object->m_startFlipY);
-        DEBUG_LOG("  - zlayer: {}", zLayerAsString(object->getObjectZLayer()));
-        DEBUG_LOG("  - zorder: {}", object->getObjectZOrder());
-        DEBUG_LOG("  - blending: {}", object->m_baseOrDetailBlending);
-        DEBUG_LOG("  - spritesheet: {}", object->getParentMode());
-        DEBUG_LOG("  - customGlowColor: {}", object->m_customGlowColor);
-        DEBUG_LOG("  - glowColorIsLBG: {}", object->m_glowColorIsLBG);
-        DEBUG_LOG("  - cantColorGlow: {}", object->m_cantColorGlow);
-        DEBUG_LOG("  - glowSprite.color: {}", object->m_glowSprite ? object->m_glowSprite->getColor() : ccColor3B {0, 0, 0});
-        DEBUG_LOG("  - opacityMod: {}", object->m_opacityMod);
-        DEBUG_LOG("  - isDecoration2: {}", object->m_isDecoration2);
-        DEBUG_LOG("  - objectType: {}", (int)object->m_objectType);
-        DEBUG_LOG("  - colorSprite: {}", object->m_colorSprite);
-        DEBUG_LOG("  - glowSprite: {}", object->m_glowSprite);
-        DEBUG_LOG("  - isObjectBlack: {}", object->m_isObjectBlack);
-        DEBUG_LOG("  - isObjectChildrenBlack: {}", object->m_isColorSpriteBlack);
-        DEBUG_LOG("  - blackChildOpacity: {}", object->m_blackChildOpacity);
-        DEBUG_LOG("  - blackChildOpacityLocked: {}", object->m_blackChildOpacityLocked);
-        DEBUG_LOG("  - activeMainColorID: {}", object->m_activeMainColorID);
-        DEBUG_LOG("  - activeDetailColorID: {}", object->m_activeDetailColorID);
-        DEBUG_LOG("  - m_usesAudioScale: {}", object->m_usesAudioScale);
-        DEBUG_LOG("  - m_customAudioScale: {}", object->m_customAudioScale);
-        DEBUG_LOG("  - m_minAudioScale: {}", object->m_minAudioScale);
-        DEBUG_LOG("  - m_maxAudioScale: {}", object->m_maxAudioScale);
-        if (object->getHasRotateAction())
-            DEBUG_LOG("  - m_rotationAnimationSpeed: {}", ((EnhancedGameObject*)object)->m_rotationAnimationSpeed);
-        DEBUG_LOG("  - childCount: {}", object->getChildrenCount());
-        if (object->m_baseColor && object->m_baseColor->m_usesHSV)
-            DEBUG_LOG("  - baseHSV: {} {} {} {} {}", object->m_baseColor->m_hsv.h, object->m_baseColor->m_hsv.s, object->m_baseColor->m_hsv.v, object->m_baseColor->m_hsv.absoluteSaturation, object->m_baseColor->m_hsv.absoluteBrightness);
-        if (object->m_detailColor && object->m_detailColor->m_usesHSV)
-            DEBUG_LOG("  - detailHSV: {} {} {} {} {}", object->m_detailColor->m_hsv.h, object->m_detailColor->m_hsv.s, object->m_detailColor->m_hsv.v, object->m_detailColor->m_hsv.absoluteSaturation, object->m_detailColor->m_hsv.absoluteBrightness);
-        if (object->getHasRotateAction())
-            DEBUG_LOG("  - rotationDelta: {}", ((EnhancedGameObject*)object)->m_rotationDelta);
-
-        if (
-            object->isTrigger() ||
-            object->m_isHide ||
-            object->m_objectID == GUIDE_OBJECT_ID ||
-            object->m_objectID == KEYFRAME_OBJECT_ID
-        ) {
-            continue;
-        }
-
-        if (object == layer->m_endPortal)
-            continue;
-
-        if (object->getHasRotateAction())
-            ((EnhancedGameObject*)object)->updateRotateAction(0.0f);
-
-        usedColorChannels.insert(object->m_activeMainColorID);
-        usedColorChannels.insert(object->m_activeDetailColorID);
-
-        sorter.addGameObject(object);
+    auto ret = new Renderer(layer);
+    if (ret->init()) {
+        ret->autorelease();
+        currentRenderer = ret;
+        return ret;
     }
 
-    predictBlendingStates();
+    log::error("Failed to initialize renderer");
+    delete ret;
+    showFailureNotification();
+    return nullptr;
+}
 
-    DEBUG_LOG("m_lightBGColor: {}", layer->m_lightBGColor);
+bool Renderer::checkOpenGLSupport() {
+    i32 bindings = 0, cullingBuffers = 0, drawingBuffers = 0;
+    glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, &bindings);
+    glGetIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &cullingBuffers);
+    glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &drawingBuffers);
 
-    for (auto it = sorter.iterator(); !it.isEnd(); it.next())
-        objects.push_back(it.get());
+    log::info("OpenGL {} on {}", (const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER));
+    log::info("Storage buffers: {} bindings, {} compute, {} vertex", bindings, cullingBuffers, drawingBuffers);
 
-    log::info("Generating static rendering buffer....");
-
-    renderedGameObjectCount = objects.size();
-    
-    generateObjectInfoBuffer(objects);
-
-    u32 groupCombCount = groupManager.getGroupCombinationCount();
-    log::info("{} group combinations detected", groupCombCount);
-
-    log::info("Generating vertex buffer...");
-
-    for (auto& value : colorChannelsIsBlending)
-        value = false;
-
-    fetchBlendingStates();
-
-    for (auto object : objects)
-        objectBatch.writeGameObject(object);
-    objectBatch.finishWriting();
-
-    log::info("Sprite count: {}", objectBatch.getSpriteCount());
-
-    std::map<std::string, std::string> shaderMacroVariables;
-
-    log::info("Compiling shaders...");
-    shader = Shader::create("objectDrawing.vert", "objectDrawing.frag", shaderMacroVariables);
-    if (!shader)
+    if (
+        bindings <= AREA_CURVE_BUFFER_BINDING ||
+        cullingBuffers < CULLING_STORAGE_BUFFER_COUNT ||
+        drawingBuffers < DRAWING_STORAGE_BUFFER_COUNT
+    ) {
+        log::error("Device doesn't support enough storage buffers");
         return false;
-
-    log::info("Compiled objectDrawing shader");
-
-    cullingComputeShader = Shader::createCompute("objectCulling.comp", shaderMacroVariables);
-    if (!cullingComputeShader)
-        return false;
-
-    log::info("Compiled objectCulling shader");
-
-    colorChannelBufferObject = Buffer::createDynamicDraw("ColorChannelBuffer", sizeof(ColorChannelBuffer));
-    if (!colorChannelBufferObject)
-        return false;
-    colorChannelBuffer = (ColorChannelBuffer*)colorChannelBufferObject->mapWriteOnly();
-
-    gameStateBuffer = Buffer::createDynamicDraw("GameStateBuffer", sizeof(GameStateBuffer));
-    if (!gameStateBuffer)
-        return false;
-
-    debugText = DebugText::create();
-    layer->addChild(debugText, 1000);
-
-    if (useOptimizations()) {
-        for (auto object : CCArrayExt<GameObject*, false>(layer->m_objects)) {
-            if (object != layer->m_endPortal)
-                object->deactivateObject(true);
-        }
     }
 
-    generateBatchNodes();
-
-    setZOrder(-99999);
-    setEnabled(true);
-
-    rendererStartTime = getTime();
-
-    layer->m_objectLayer->addChild(new FinishNode, 99999);
-
-    reset();
-
-    if (debugToolsEnabled) {
-        Notification::create(
-            "Debug tools removes ALL optimizations!\nDisable it for better performance.",
-            NotificationIcon::Warning,
-            5.0f
-        )->show();
-    }
-
-    setID("iliashdz.bismuth/renderer");
-
-    log::info("Renderer initialized");
     return true;
 }
 
-void Renderer::generateBatchNodes() {
-    for (const auto& id : objectBatch.getUsedLayerIds()) {
-        auto batchNode = ObjectBatchNode::create(id);
-        batchNode->setID(id.asID());
+bool Renderer::init() {
+    if (!CCNode::init() || !checkOpenGLSupport())
+        return false;
 
-        if (!batchNode) continue;
+    LoadingTimes times;
 
-        if (id.spriteSheet == SpriteSheet::PARTICLE && isSuperLayer(id.zlayer))
-            continue;
-        
-        auto node = getSpriteBatchNodeWithLayerId(id);
+    debugToolsEnabled  = Mod::get()->getSettingValue<bool>("debug_tools");
+    disableObjectPulse = Mod::get()->getSettingValue<bool>("disable_object_pulse");
 
-        if (!node) continue;
+    // Without shaders, the level should be left the way it is
+    chunkCullingShader = Shader::createCompute("chunkCulling.comp");
+    cullingShader = Shader::createCompute("objectCulling.comp");
+    drawingShader = Shader::create("objectDrawing.vert", "objectDrawing.frag");
+    if (!chunkCullingShader || !cullingShader || !drawingShader)
+        return false;
 
-        vanillaBatchNodes.insert(node);
+    mvpLocation             = drawingShader->location("u_mvp");
+    directQuadStartLocation = drawingShader->location("u_directQuadStart");
+    drawingShader->setInt("u_spriteSheetTexture", 0);
 
-        int zorder = node->getZOrder();
+    times.add("shaders");
+    if (debugToolsEnabled)
+        spriteStore.keepSources();
+    addObjects(times);
 
-        layer->m_objectLayer->addChild(batchNode, node->getZOrder());
-        batchNodes.push_back(batchNode);
+    if (!spriteStore.isValid()) {
+        log::error("Level has too many sprites");
+        return false;
     }
 
-    for (auto node : CCArrayExt<CCNode*, false>(layer->m_batchNodes)) {
-        if (node && dynamic_cast<CCSpriteBatchNode*>(node))
-            vanillaBatchNodes.insert((CCSpriteBatchNode*)node);
-    }
+    times.add("cleanup");
+    spriteStore.createBuffers();
+    colorChannelBuffer = Buffer::createDynamicDraw("ColorChannelBuffer", sizeof(ColorChannelBuffer));
+    gameStateBuffer    = Buffer::createDynamicDraw("GameStateBuffer", sizeof(GameStateBuffer));
+
+    glGenVertexArrays(1, &vertexArray);
+
+    createBatchNodes();
+
+    debugText = DebugText::create();
+    debugText->setVisible(false);
+    layer->addChild(debugText, 1000);
+
+    setID("renderer"_spr);
+    setEnabled(true);
+
+    times.add("buffers");
+
+    log::info(
+        "Renderer initialized in {} ms: {} objects drawn by the GPU ({} sprites, {} group combinations), {} by the game",
+        times.getTotal(),
+        spriteStore.getObjectCount(),
+        spriteStore.getSpriteCount(),
+        groupManager.getGroupCombinationCount(),
+        spriteStore.getLiveObjectCount()
+    );
+    log::debug("Loading times: {}", times.getText());
+    return true;
 }
 
-void Renderer::terminate() {
-    currentRenderer = nullptr;
-    log::info("Renderer terminated");
-}
+// The game adds these right after the portal they belong to
+#define PORTAL_BACK_ID 38
+#define TELEPORT_EXIT_ID 749
 
-void Renderer::prepareShaderUniforms() {
-    kmMat4 matrixP;
-	kmMat4 matrixMV;
-	kmMat4 matrixMVP;
-	
-	kmGLGetMatrix(KM_GL_PROJECTION, &matrixP);
-	kmGLGetMatrix(KM_GL_MODELVIEW, &matrixMV);
-	
-	kmMat4Multiply(&matrixMVP, &matrixP, &matrixMV);
+#define PORTAL_COLOR_MAX_OBJECTS 1000
 
-    (kmMat4&)gameState.u_mvp = matrixMVP;
-    gameState.u_timer = gameTimer;
-    gameState.u_cameraViewSize = glm::vec2(layer->m_cameraWidth, layer->m_cameraHeight);
-    auto winsize = CCDirector::get()->getWinSize();
-    gameState.u_winSize = glm::vec2(winsize.width, winsize.height);
-    gameState.u_screenRight = CCDirector::get()->getScreenRight();
-    gameState.u_cameraUnzoomedX = layer->m_cameraUnzoomedX;
-    ccColor3B specialLightBG = GameToolbox::transformColor(layer->m_effectManager->activeColorForIndex(COLOR_CHANNEL_BG), 0.0, -0.2, 0.2);
-    gameState.u_specialLightBGColor = ccColor3BToGLM(specialLightBG);
+void Renderer::addObjects(LoadingTimes& times) {
+    ObjectClassifier classifier(layer, nodeTable);
+    times.add("triggers");
+    const auto& areaTargets = classifier.getAreaTargets();
 
-    auto winSize = CCDirector::get()->getWinSize();
+    std::bitset<COLOR_CHANNEL_COUNT> channels;
+    std::vector<GameObject*> objectsToRemove;
 
-    vec2 cameraBottomLeft  = ccPointToGLM(layer->m_objectLayer->convertToNodeSpace({0, 0}));
-    vec2 cameraBottomRight = ccPointToGLM(layer->m_objectLayer->convertToNodeSpace({winSize.width, 0}));
-    vec2 cameraTopLeft     = ccPointToGLM(layer->m_objectLayer->convertToNodeSpace({0, winSize.height}));
+    findPortalColors();
+    spriteStore.reserve(layer->m_objects->count());
 
-    vec2 cameraRight = cameraBottomRight - cameraBottomLeft;
-    vec2 cameraUp    = cameraTopLeft     - cameraBottomLeft;
+    GameObject* lastPortal = nullptr;
 
-    gameState.u_cameraPosition = cameraBottomLeft;
+    for (auto object : CCArrayExt<GameObject*, false>(layer->m_objects)) {
+        bool isDrawable  = classifier.isDrawable(object);
+        bool isSupported = classifier.isSupported(object);
 
-    gameState.u_cameraRight = glm::normalize(cameraRight);
-    gameState.u_cameraUp    = glm::normalize(cameraUp);
+        // The parts of a portal always have the same color as the portal itself
+        GameObject* colorOwner = nullptr;
+        if (object->m_objectID != PORTAL_BACK_ID && object->m_objectID != TELEPORT_EXIT_ID)
+            lastPortal = object;
+        else if (lastPortal && object->m_mainColorKeyIndex > 0 && object->m_mainColorKeyIndex == lastPortal->m_mainColorKeyIndex)
+            colorOwner = lastPortal;
 
-    gameState.u_cameraSize = glm::vec2 { glm::length(cameraRight), glm::length(cameraUp) };
+        if (isDrawable) {
+            for (int channel : { object->m_activeMainColorID, object->m_activeDetailColorID }) {
+                if (channel > 0 && channel < COLOR_CHANNEL_COUNT)
+                    channels.set(channel);
+            }
 
-    float flipProgress = layer->m_gameState.m_levelFlipProgress;
+            if (isSupported) {
+                auto entry = areaTargets.getEntry(object);
+                // The game uses this to tell apart objects that only have to be moved once per frame
+                bool isStatic = !object->m_isDecoration2;
 
-    if (layer->m_cameraFlip == -1.0f)
-        flipProgress = 1.0f - flipProgress;
+                auto portalColor = portalColors.find(object->m_mainColorKeyIndex);
 
-    gameState.u_gameStateCameraPositionX = layer->m_gameState.m_cameraPosition.x;
-    gameState.u_gameStateCameraZoom = layer->m_gameState.m_cameraZoom;
-    gameState.u_winSizeWidth = CCDirector::get()->getWinSize().width;
-    gameState.u_levelFlipProgress = flipProgress;
-
-    gameState.u_gameStateFlags = 0;
-    if (layer->m_player1->m_isDead)
-        gameState.u_gameStateFlags |= GAME_STATE_IS_PLAYER_DEAD;
-
-    if (disableObjectPulse)
-        gameState.u_audioScale = 0.5;
-    else
-        gameState.u_audioScale = audioScale;
-
-    gameStateBuffer->write(&gameState, sizeof(gameState));
-}
-
-void Renderer::prepareColorChannelBuffer() {
-    PROFILER_SCOPE("Renderer::prepareColorChannelBuffer");
-
-    auto effectManager = layer->m_effectManager;
-
-    for (usize i = 0; i < effectManager->m_colorActionSpriteVector.size(); i++) {
-        auto sprite = effectManager->m_colorActionSpriteVector[i];
-        if (sprite == nullptr)
-            continue;
-
-        auto id = sprite->m_colorID;
-
-        auto& channelColor = colorChannelBuffer->u_channelColors[id];
-        channelColor.r = sprite->m_copyColor.r;
-        channelColor.g = sprite->m_copyColor.g;
-        channelColor.b = sprite->m_copyColor.b;
-        channelColor.a = (u8)sprite->m_opacity;
-    }
-
-    auto color = colorChannelBuffer->u_channelColors[COLOR_CHANNEL_LBG];
-
-    colorChannelBuffer->u_channelColors[COLOR_CHANNEL_BLACK] = { 0, 0, 0, 255 };
-    colorChannelBufferObject->flush(0, colorChannelBufferObject->getSize());
-}
-
-void Renderer::generateObjectInfoBuffer(std::vector<GameObject*>& objects) {
-    std::vector<ObjectInfo> objectInfos;
-    std::map<ObjectInfo, usize> objectIndiciesPerObjectInfo;
-
-    for (auto object : objects) {
-        auto objectInfo = generateObjectInfoFromObject(object);
-
-        usize index;
-
-        auto it = objectIndiciesPerObjectInfo.find(objectInfo);
-        if (it != objectIndiciesPerObjectInfo.end())
-            index = it->second;
-        else {
-            index = objectInfos.size();
-            objectIndiciesPerObjectInfo[objectInfo] = index;
-            objectInfos.push_back(objectInfo);
+                spriteStore.addObject(
+                    object,
+                    groupManager.addObject(object, isStatic, entry ? entry->areaClass : 0),
+                    areaEffects.addObject(object, areaTargets),
+                    colorOwner,
+                    portalColor != portalColors.end() ? portalColor->second : 0
+                );
+            } else
+                spriteStore.addLiveObject(object);
         }
 
-        objectIndicies[object] = index;
-    }
+        if (!isSupported || object->m_isUIObject)
+            continue;
 
-    log::info("Found {} unique static object property combinations", objectInfos.size());
-    objectInfoBuffer = Buffer::createStaticDraw("ObjectInfoBuffer", objectInfos.data(), objectInfos.size() * sizeof(ObjectInfo));
-};
+        if (debugToolsEnabled) {
+            liveSprites.ignoreSprite(object);
+            if (object->m_colorSprite) liveSprites.ignoreSprite(object->m_colorSprite);
+            if (object->m_glowSprite)  liveSprites.ignoreSprite(object->m_glowSprite);
 
-ObjectInfo Renderer::generateObjectInfoFromObject(GameObject* object) {
-    ObjectInfo info;
+            // The game draws them too, so everything random has to be the same
+            areaEffects.trackObject(object);
+        } else {
+            gpuObjects.insert(object);
+            objectsToRemove.push_back(object);
 
-    if (object->getHasRotateAction() && !((EnhancedGameObject*)object)->m_disableRotation) {
-        auto rotatingObject = (EnhancedGameObject*)object;
-
-        float flipRotation = (object->m_startFlipX ? -1.0f : 1.0f) *
-                                (object->m_startFlipY ? -1.0f : 1.0f) *
-                                glm::sign(object->m_startScaleX) *
-                                glm::sign(object->m_startScaleY);
-
-        info.rotationSpeed = flipRotation * rotatingObject->m_rotationDelta; // 'rotationDelta' is incorrect naming
-    } else
-        info.rotationSpeed = 0.0;
-
-    info.flags = 0;
-    if (object->m_usesAudioScale && !object->m_hasNoAudioScale) {
-        info.flags |= OBJECT_FLAG_USES_AUDIO_SCALE;
-    
-        if (object->m_customAudioScale) {
-            info.flags |= OBJECT_FLAG_CUSTOM_AUDIO_SCALE;
-            info.audioScaleMin = object->m_minAudioScale;
-            info.audioScaleMax = object->m_maxAudioScale;
+            if (classifier.isPositionUsed(object) && areaTargets.isAffected(object))
+                areaEffects.trackObject(object);
         }
-        
-        if (typeinfo_cast<RingObject*>(object))
-            info.flags |= OBJECT_FLAG_IS_ORB;
     }
 
-    info.baseColorChannelId = object->m_activeMainColorID;
-    info.detailColorChannelId = object->m_activeDetailColorID;
+    times.add("objects");
 
-    if (object->m_baseColor && object->m_baseColor->m_usesHSV) {
-        info.flags |= OBJECT_FLAG_HAS_BASE_HSV;
-        info.baseHSV = packHSV(object->m_baseColor->m_hsv);
+    groupManager.finish();
+    areaEffects.finish(areaTargets);
+
+    for (i32 i = 0; i < COLOR_CHANNEL_COUNT; i++) {
+        if (channels[i])
+            usedChannels.push_back(i);
     }
 
-    if (object->m_detailColor && object->m_detailColor->m_usesHSV) {
-        info.flags |= OBJECT_FLAG_HAS_DETAIL_HSV;
-        info.detailHSV = packHSV(object->m_detailColor->m_hsv);
-    }
+    // The colors the level starts with
+    blendingChannels = getBlendingChannels(
+        layer->m_levelSettings && layer->m_levelSettings->m_effectManager
+            ? layer->m_levelSettings->m_effectManager
+            : layer->m_effectManager
+    );
+    findVariableChannels();
 
-    float opacity = (object->m_opacityMod2 > 0.0) ? object->m_opacityMod2 : 1.0;
-    float glowOpacity = object->m_opacityMod;
-    float blackChildOpacity = 1.0f;
+    spriteStore.sortSprites(blendingChannels, variableChannels);
 
-    if (object->m_hasCustomChild && !object->m_blackChildOpacityLocked && object->m_blackChildOpacity > 0.0f)
-        blackChildOpacity = object->m_blackChildOpacity;
-
-    info.opacityValues = glm::packUnorm4x8({opacity, blackChildOpacity, glowOpacity, 0});
-
-    if (object->m_cantColorGlow && object->m_glowSprite) {
-        auto color = object->m_glowSprite->getColor();
-
-        info.flags |= OBJECT_FLAG_HAS_STATIC_GLOW_COLOR;
-        info.staticGlowColor = {color.r, color.g, color.b, 255};
-    }
-
-    if (object->m_isInvisibleBlock) info.flags |= OBJECT_FLAG_IS_INVISIBLE_BLOCK;
-    if (object->m_customGlowColor)  info.flags |= OBJECT_FLAG_SPECIAL_GLOW_COLOR;
-    if (object->m_glowColorIsLBG)   info.flags |= OBJECT_FLAG_IS_GLOW_COLOR_LBG;
-
-    if (object->m_objectType == GameObjectType::Solid)
-        info.flags |= OBJECT_FLAG_IS_STATIC_OBJECT;
-    info.fadeMargin = object->m_fadeMargin;
-
-    return info;
-}
-
-void Renderer::draw() {
-    PROFILER_SCOPE("Renderer::draw");
-    fetchBlendingStates();
-
-    u64 prevTime = getTime();
-    prepareShaderUniforms();
-    if (!isPaused()) {
-        prepareColorChannelBuffer();
-        groupManager.updateGroupStateBuffer();
-
-        objectBatch.predraw();
-    }
-
-    renderingTimer.start();
-}
-
-void Renderer::finish() {
-    renderingTimer.stop();
-
-    updateDebugText();
-}
-
-void Renderer::updateDebugText() {
-    std::string text = "";
-
-    if (differenceModeEnabled && !enabled) {
-        debugText->setText(text);
+    if (!spriteStore.isValid())
         return;
-    }
-    
-    if (differenceModeEnabled && enabled)
-        text += "Difference mode is enabled (F9 to disable)\n";
-    else if (!enabled)
-        text += "Bismuth renderer is disabled (F8 to enable)\n";
 
-    if (debugTextEnabled) {
-        auto screenSize = CCDirector::get()->getWinSizeInPixels();
+    times.add("sorting");
 
-        text += fmt::format("Bismuth renderer {}\n", Mod::get()->getVersion().toVString());
-        text += fmt::format("OpenGL {}\n", (const char*)glGetString(GL_VERSION));
-        text += fmt::format("{}\n", (const char*)glGetString(GL_VENDOR));
-        text += fmt::format("{}\n", (const char*)glGetString(GL_RENDERER));
+    LevelReducer reducer(layer, classifier);
 
-        for (auto& [name, value] : debugTextEntries)
-            text += name + ": " + value + "\n";
+    for (auto object : objectsToRemove) {
+        object->deactivateObject(true);
 
-        text += "\n";
-        if (debugToolsEnabled)
-            text += "Debug tools enabled, all optimizations disabled\n";
-        text += "Press F3 to hide this screen\n";
+        // The game still has to find these, that's how it decides what color they have
+        if (!portalColors.contains(object->m_mainColorKeyIndex))
+            reducer.removeObject(object);
     }
 
-    debugText->setText(text);
+    reducer.finish();
+    reducedObjectCount = reducer.getRemovedCount();
+
+    if (objectsToRemove.empty())
+        return;
+
+    remainingObjects = CCArray::create();
+    for (auto object : CCArrayExt<GameObject*, false>(layer->m_objects)) {
+        if (!reducer.isUntouched(object))
+            remainingObjects->addObject(object);
+    }
 }
 
-void Renderer::bindCullingComputeShaderBuffers() {
-    gameStateBuffer->bindAsUniformBuffer(GAME_STATE_BUFFER_BINDING);
-    objectInfoBuffer->bindAsStorageBuffer(OBJECT_INFO_BUFFER_BINDING);
-    colorChannelBufferObject->bindAsStorageBuffer(COLOR_CHANNEL_BUFFER_BINDING);
-    groupManager.bindGroupStateBuffers();
+static bool hasOwnColor(GameObject* object) {
+    return object->m_activeMainColorID > 0 || object->m_baseUsesHSV;
 }
 
-static const std::map<i32, i32> colorTriggerObjectIds = {
-    { 29,  1000 },
-    { 30,  1001 },
-    { 104, 1002 },
-    { 105, 1004 },
+/*
+    Objects with the same color key all get the color of the first one that is on the screen.
+    The back of a portal has the key of its portal, but it's white. So everyone turns white
+    once the portal has left the screen and the back hasn't.
+*/
+void Renderer::findPortalColors() {
+    std::unordered_map<i32, u32> objectCounts;
+    std::vector<i32> keys;
+
+    GameObject* lastPortal = nullptr;
+
+    for (auto object : CCArrayExt<GameObject*, false>(layer->m_objects)) {
+        i32 key = object->m_mainColorKeyIndex;
+        if (key <= 0)
+            continue;
+
+        objectCounts[key]++;
+
+        if (object->m_objectID != PORTAL_BACK_ID) {
+            if (object->m_objectID != TELEPORT_EXIT_ID)
+                lastPortal = object;
+            continue;
+        }
+
+        bool hasPortal = lastPortal && lastPortal->m_mainColorKeyIndex == key;
+        if (hasPortal && hasOwnColor(lastPortal) && std::find(keys.begin(), keys.end(), key) == keys.end())
+            keys.push_back(key);
+    }
+
+    for (auto key : keys) {
+        // Keeping all of these around for the game is not worth it if there are too many
+        if (objectCounts[key] <= PORTAL_COLOR_MAX_OBJECTS && portalColors.size() + 1 < PORTAL_COLOR_LIMIT)
+            portalColors.emplace(key, portalColors.size() + 1);
+    }
+}
+
+void Renderer::createBatchNodes() {
+    const auto& nodes = nodeTable.getNodes();
+
+    for (usize i = 0; i < nodes.size(); i++) {
+        auto node = RendererBatchNode::create(this, nodes[i], i);
+        node->setID(fmt::format("{}/batch-node-{}", Mod::get()->getID(), i));
+
+        nodes[i]->getParent()->addChild(node, nodes[i]->getZOrder());
+        // Nodes that have the same z order stay in the order they have been added in
+        node->setOrderOfArrival(nodes[i]->getOrderOfArrival());
+
+        batchNodes.push_back(node);
+    }
+}
+
+//// BLENDING ////
+
+// Triggers that always change the same color channel
+static const std::unordered_map<i32, i32> colorTriggerChannels = {
+    { 29,  COLOR_CHANNEL_BG },
+    { 30,  COLOR_CHANNEL_G1 },
+    { 104, COLOR_CHANNEL_LINE },
+    { 105, COLOR_CHANNEL_OBJ },
     { 221, 1 },
     { 717, 2 },
     { 718, 3 },
     { 743, 4 },
-    { 744, 1003 },
-    { 899, -1 },
-    { 900, -1 },
-    { 915, -1 },
+    { 744, COLOR_CHANNEL_3DL }
 };
 
-void Renderer::predictBlendingStates() {
-    struct ColorTrigger {
-        float x;
-        i32 colorChannel;
-        bool blending;
-    };
+static i32 getChannelOfColorTrigger(GameObject* object) {
+    auto it = colorTriggerChannels.find(object->m_objectID);
+    if (it != colorTriggerChannels.end())
+        return it->second;
 
-    std::vector<ColorTrigger> colorTriggers;
+    if (object->m_objectID == 899 || object->m_objectID == 900 || object->m_objectID == 915)
+        return static_cast<EffectGameObject*>(object)->m_targetColor;
 
-    float leftmostX = 0.0f;
+    return 0;
+}
 
+// The game doesn't care about what the level says for these
+static bool isAlwaysBlending(i32 channel) {
+    return channel == COLOR_CHANNEL_P1 ||
+           channel == COLOR_CHANNEL_P2 ||
+           channel == COLOR_CHANNEL_LBG;
+}
+
+void Renderer::findVariableChannels() {
     for (auto object : CCArrayExt<GameObject*, false>(layer->m_objects)) {
-        if (!object) continue;
-
-        auto it = colorTriggerObjectIds.find(object->m_objectID);
-        if (it == colorTriggerObjectIds.end())
+        i32 channel = getChannelOfColorTrigger(object);
+        if (channel <= 0 || channel >= COLOR_CHANNEL_COUNT || isAlwaysBlending(channel))
             continue;
 
-        auto trigger = (EffectGameObject*)object;
-        if (trigger->m_isSpawnTriggered || trigger->m_isTouchTriggered)
-            continue;
-
-        i32 colorChannel = it->second != -1 ? it->second : trigger->m_targetColor;
-
-        if (object->m_startPosition.x < leftmostX)
-            leftmostX = object->m_startPosition.x;
-
-        colorTriggers.push_back({
-            .x = object->m_startPosition.x,
-            .colorChannel = colorChannel,
-            .blending = trigger->m_usesBlending
-        });
+        if (static_cast<EffectGameObject*>(object)->m_usesBlending != blendingChannels[channel])
+            variableChannels.set(channel);
     }
-
-    std::sort(colorTriggers.begin(), colorTriggers.end(), [](const auto& a, const auto& b) {
-        return a.x < b.x;
-    });
-
-    ColorChannelBlendStates blendStates;
-
-    for (int i = 0; i < blendStates.size(); i++) {
-        auto action = layer->m_levelSettings->m_effectManager->m_colorActionVector[i];
-        blendStates[i] = (action ? action->m_blending : false) && usedColorChannels.contains(i);
-    }
-
-    blendStates[COLOR_CHANNEL_P1]  = true;
-    blendStates[COLOR_CHANNEL_P2]  = true;
-    blendStates[COLOR_CHANNEL_LBG] = true;
-
-    predictedObjectBlendStates.clear();
-
-    float currentX = leftmostX - 10.0f;
-
-    for (auto trigger : colorTriggers) {
-        if (trigger.x > currentX) {
-            predictedObjectBlendStates.insert(blendStates);
-            currentX = trigger.x;
-        }
-
-        if (
-            trigger.colorChannel != COLOR_CHANNEL_P1 &&
-            trigger.colorChannel != COLOR_CHANNEL_P2 &&
-            trigger.colorChannel != COLOR_CHANNEL_LBG &&
-            usedColorChannels.contains(trigger.colorChannel)
-        ) {
-            blendStates[trigger.colorChannel] = trigger.blending;
-        }
-    }
-    
-    predictedObjectBlendStates.insert(blendStates);
-
-    log::info("Predicted {} unique object blending states", predictedObjectBlendStates.size());
 }
 
-void Renderer::fetchBlendingStates() {
-    std::fill(colorChannelsIsBlending.begin(), colorChannelsIsBlending.end(), false);
+ChannelSet Renderer::getBlendingChannels(GJEffectManager* effectManager) const {
+    ChannelSet ret;
+    const auto& actions = effectManager->m_colorActionVector;
 
-    for (i32 i = 0; i < colorChannelsIsBlending.size(); i++) {
-        auto action = layer->m_effectManager->m_colorActionVector[i];
-
-        if (action && action->m_blending && usedColorChannels.contains(i))
-            colorChannelsIsBlending[i] = true;
+    for (auto channel : usedChannels) {
+        auto action = (usize)channel < actions.size() ? actions[channel] : nullptr;
+        if (isAlwaysBlending(channel) || (action && action->m_blending))
+            ret.set(channel);
     }
 
-    colorChannelsIsBlending[COLOR_CHANNEL_P1]  = true;
-    colorChannelsIsBlending[COLOR_CHANNEL_P2]  = true;
-    colorChannelsIsBlending[COLOR_CHANNEL_LBG] = true;
+    return ret;
 }
+
+void Renderer::updateBlendingChannels() {
+    auto current = getBlendingChannels(layer->m_effectManager);
+    auto unexpected = (current ^ blendingChannels) & ~variableChannels;
+
+    if (unexpected.any()) {
+        log::info("{} color channels changed blending unexpectedly, sorting again", unexpected.count());
+
+        variableChannels |= unexpected;
+        spriteStore.sortSprites(current, variableChannels);
+        spriteStore.createBuffers();
+        blendingChannels = current;
+    }
+
+    for (auto& word : colorChannels.u_channelBlending)
+        word = 0;
+
+    for (auto channel : usedChannels) {
+        if (current[channel])
+            colorChannels.u_channelBlending[channel / 32] |= 1u << (channel % 32);
+    }
+}
+
+//// UPDATING ////
 
 void Renderer::update(float dt) {
+    updateMirrorState();
+    areaEffects.beginFrame();
+
     gameTimer += dt;
-
-    if (debugText->isVisible())
-        updateDebugText();
-
-    auto& gstate = layer->m_gameState;
-    cameraCenterPos = ccPointToGLM(gstate.m_cameraLastPosition + CCPoint(layer->m_cameraWidth * 0.5, layer->m_cameraHeight * 0.5));
+    isOutdated = true;
+    isNewFrame = true;
 }
 
-CCSpriteBatchNode* Renderer::getSpriteBatchNodeWithLayerId(LayerKey id) {
-    CCNode* node = layer->parentForZLayer((i32)id.zlayer, id.blending, (i32)id.spriteSheet, false);
-    
-    if (!node || id.spriteSheet == SpriteSheet::SPECIAL || id.spriteSheet == SpriteSheet::_UNK)
-        return nullptr;
+void Renderer::reset() {
+    groupManager.resetGroupStates();
+    areaEffects.reset();
+    mirrorState = 0;
+    isOutdated  = true;
 
-    return (CCSpriteBatchNode*)node;
+    hadMovingObjects  = false;
+    hadGrowingObjects = false;
+
+    // This makes all the enter effects start over
+    frame += 2;
 }
 
-Ref<Renderer> Renderer::create(PlayLayer* layer, CCArray* objects) {
-    auto ren = new Renderer;
+void Renderer::updateMirrorState() {
+    const auto& state = layer->m_gameState;
+    bool isLeaving    = layer->m_cameraFlip == -1.0f;
+    u32 changes       = 0;
 
-    if (ren->init(layer, objects)) {
-        ren->autorelease();
-        return ren;
+    // The changes stay until they have been drawn
+    if (!isNewFrame)
+        mirrorState = MIRROR_STATE_ATTEMPT(mirrorState);
+
+    if (state.m_levelFlipProgress > 0.0f && state.m_levelFlipProgress < 1.0f) {
+        float progress = isLeaving ? 1.0f - state.m_levelFlipProgress : state.m_levelFlipProgress;
+
+        if (progress >= 0.5f)
+            changes = MIRROR_STATE_IS_FLIPPED;
+        else if (state.m_inSecondHalfOfFlipAnimation)
+            changes = MIRROR_STATE_IS_RETURNING | (isLeaving ? MIRROR_STATE_IS_LEAVING : 0);
+    } else if (layer->m_resetActiveObjects)
+        changes = MIRROR_STATE_IS_FINISHED;
+
+    if (changes == 0)
+        return;
+
+    // Whatever is left of the previous attempts doesn't count anymore
+    if (mirrorState == 0) {
+        mirrorAttempt = mirrorAttempt % (MIRROR_ATTEMPT_LIMIT - 1) + 1;
+        mirrorState   = mirrorAttempt;
     }
 
-    if (Mod::get()->getSettingValue<bool>("enabled")) {
-        auto notif = Notification::create(
-            "Failed to initialize Bismuth. Proceeding with Vanilla.",
-            NotificationIcon::Error,
-            5.0f
-        );
+    mirrorState = MIRROR_STATE_ATTEMPT(mirrorState) | changes;
+}
 
-        notif->retain();
+void Renderer::updateWhitePortals() {
+    if (portalColors.empty())
+        return;
 
-        CCDirector::get()->getActionManager()->addAction(
-            CCSequence::create(
-                CCDelayTime::create(0.1f),
-                CCCallFunc::create(notif, callfunc_selector(Notification::show)),
-                CCCallFunc::create(notif, callfunc_selector(Notification::release)),
-                NULL
-            ),
-            notif,
-            false
+    u32 found = 0;
+    whitePortals = 0;
+
+    for (i32 i = 0; i < layer->m_activeObjectsCount; i++) {
+        auto object = layer->m_activeObjects[i];
+
+        auto it = portalColors.find(object->m_mainColorKeyIndex);
+        if (it == portalColors.end() || ((found >> it->second) & 1) != 0)
+            continue;
+
+        found |= 1u << it->second;
+        if (!hasOwnColor(object))
+            whitePortals |= 1u << it->second;
+    }
+}
+
+void Renderer::filterActiveObjects() {
+    updateWhitePortals();
+
+    if (debugToolsEnabled)
+        return;
+
+    auto& objects = layer->m_activeObjects;
+    i32 count = 0;
+
+    for (i32 i = 0; i < layer->m_activeObjectsCount; i++) {
+        auto object = objects[i];
+        if (!gpuObjects.contains(object))
+            objects[count++] = object;
+    }
+
+    layer->m_activeObjectsCount = count;
+}
+
+void Renderer::stopObjectPulse() {
+    if (!disableObjectPulse)
+        return;
+
+    for (i32 i = 0; i < layer->m_activeObjectsCount; i++) {
+        auto object = layer->m_activeObjects[i];
+        if (!object->m_usesAudioScale || object->m_hasNoAudioScale)
+            continue;
+
+        float scale = NEUTRAL_AUDIO_SCALE;
+        if (object->m_customAudioScale)
+            scale = (scale - 0.1f) * (object->m_maxAudioScale - object->m_minAudioScale) + object->m_minAudioScale;
+        object->setRScale(scale);
+    }
+}
+
+void Renderer::updateColorChannels() {
+    // Channels that have never been used are white
+    std::memset(colorChannels.u_channelColors, 0xff, sizeof(colorChannels.u_channelColors));
+
+    for (auto sprite : layer->m_effectManager->m_colorActionSpriteVector) {
+        if (!sprite || sprite->m_colorID < 0 || sprite->m_colorID >= COLOR_CHANNEL_COUNT)
+            continue;
+
+        colorChannels.u_channelColors[sprite->m_colorID] = {
+            sprite->m_copyColor.r,
+            sprite->m_copyColor.g,
+            sprite->m_copyColor.b,
+            (u8)sprite->m_opacity
+        };
+    }
+
+    colorChannels.u_channelColors[COLOR_CHANNEL_BLACK] = { 0, 0, 0, 255 };
+    colorChannels.u_channelColors[COLOR_CHANNEL_WHITE] = { 255, 255, 255, 255 };
+
+    // Most of the time, there is nothing new here
+    if (std::memcmp(&colorChannels, &uploadedColorChannels, sizeof(ColorChannelBuffer)) != 0) {
+        colorChannelBuffer->replace(&colorChannels, sizeof(ColorChannelBuffer));
+        uploadedColorChannels = colorChannels;
+    }
+}
+
+void Renderer::updateEnterEffects() {
+    const auto& entering = layer->m_gameState.m_enterChannelMap;
+    const auto& leaving  = layer->m_gameState.m_exitChannelMap;
+
+    auto effects = reinterpret_cast<u32*>(gameState.u_enterEffects);
+    gameState.u_cullScale = 1.0f;
+
+    for (usize i = 0; i < ENTER_CHANNEL_LIMIT; i++) {
+        u32 enterEffect = i < entering.size() ? std::clamp(-entering[i], 0, 0xffff) : 0;
+        u32 leaveEffect = i < leaving.size()  ? std::clamp(-leaving[i],  0, 0xffff) : 0;
+
+        effects[i] = enterEffect | (leaveEffect << 16);
+
+        if (enterEffect == ENTER_SCALE_OUT_ID || leaveEffect == ENTER_SCALE_OUT_ID)
+            hadGrowingObjects = true;
+
+        if (isMovingEnterEffect(enterEffect) || isMovingEnterEffect(leaveEffect)) {
+            gameState.u_canObjectsMove = MOVEMENT_ANY;
+            hadMovingObjects = true;
+        }
+    }
+
+    if (areaEffects.hasCustomEnterEffects()) {
+        gameState.u_canObjectsMove = MOVEMENT_ANY;
+        hadMovingObjects = true;
+    }
+
+    // Some of the objects could still be busy with an effect from before
+    if (hadGrowingObjects)
+        gameState.u_cullScale = ENTER_SCALE_OUT_SIZE;
+
+    if (hadMovingObjects && gameState.u_canObjectsMove == MOVEMENT_NONE)
+        gameState.u_canObjectsMove = MOVEMENT_LEFTOVER;
+}
+
+void Renderer::updateGameState() {
+    auto winSize = CCDirector::get()->getWinSize();
+    const auto& state = layer->m_gameState;
+
+    gameState.u_enterCamera          = ccPointToGLM(state.m_cameraLastPosition);
+    gameState.u_enterCameraWidth     = layer->m_cameraWidth;
+    gameState.u_enterCameraHalfWidth = layer->m_halfCameraWidth;
+    gameState.u_enterCenterY         = state.m_cameraLastPosition.y + winSize.height * 0.5f;
+
+    gameState.u_timer      = gameTimer;
+    gameState.u_levelTime  = state.m_totalTime;
+    gameState.u_audioScale = disableObjectPulse ? NEUTRAL_AUDIO_SCALE : layer->m_player1->m_audioScale;
+    gameState.u_frame      = frame;
+
+    gameState.u_varianceShift = areaEffects.getVarianceShift();
+
+    gameState.u_flipCameraX  = state.m_cameraPosition.x;
+    gameState.u_flipWidth    = winSize.width / state.m_cameraZoom;
+    gameState.u_flipProgress = layer->m_cameraFlip == -1.0f
+        ? 1.0f - state.m_levelFlipProgress
+        : state.m_levelFlipProgress;
+
+    gameState.u_whitePortals = whitePortals;
+    gameState.u_mirrorState  = mirrorState;
+
+    // Even the objects that can't be seen are put back at the end
+    bool isMirroring = (gameState.u_flipProgress > 0.0f && gameState.u_flipProgress < 1.0f) ||
+                       (mirrorState & MIRROR_STATE_IS_FINISHED) != 0;
+
+    gameState.u_canObjectsMove = isMirroring ? MOVEMENT_ANY : MOVEMENT_NONE;
+    gameState.u_sectionFactor  = vec2 { layer->m_sectionXFactor, layer->m_sectionYFactor };
+    gameState.u_activeSections = vec4 {
+        layer->m_leftSectionIndex,
+        layer->m_bottomSectionIndex,
+        layer->m_rightSectionIndex,
+        layer->m_topSectionIndex
+    };
+
+    // The offsets are how much more fits on the screen while the camera is rotated
+    auto areaOffset = glm::vec2(layer->m_cameraWidthOffset, layer->m_cameraHeightOffset) / state.m_cameraZoom;
+    auto areaStart  = ccPointToGLM(state.m_cameraLastPosition) - areaOffset * 0.5f;
+    auto areaSize   = glm::vec2(layer->m_cameraWidth, layer->m_cameraHeight) + areaOffset;
+    gameState.u_activeArea = vec4 { areaStart.x, areaStart.y, areaStart.x + areaSize.x, areaStart.y + areaSize.y };
+
+    auto lightColor = layer->m_lightBGColor;
+    gameState.u_lightBGColor = { lightColor.r, lightColor.g, lightColor.b, 255 };
+
+    updateEnterEffects();
+}
+
+glm::dvec2 Renderer::getCameraCenter() const {
+    auto winSize = CCDirector::get()->getWinSize();
+    const auto& state = layer->m_gameState;
+
+    return glm::dvec2(ccPointToGLM(state.m_cameraPosition)) +
+           glm::dvec2(winSize.width, winSize.height) * 0.5 / (double)state.m_cameraZoom;
+}
+
+void Renderer::prepareFrame(const kmMat4& mvp) {
+    u32 directorFrame = CCDirector::get()->getTotalFrames();
+    if (!isOutdated && directorFrame == lastDirectorFrame)
+        return;
+
+    PROFILER_SCOPE("Renderer::prepareFrame");
+
+    isOutdated = false;
+    lastDirectorFrame = directorFrame;
+
+    // The game can draw the same thing more than once
+    if (isNewFrame)
+        frame++;
+    isNewFrame = false;
+
+    updateBlendingChannels();
+    updateColorChannels();
+    areaEffects.updateBuffers();
+    updateGameState();
+    groupManager.updateBuffers(layer->m_effectManager, getCameraCenter());
+    liveSprites.update(nodeTable.getNodes());
+
+    // The layers are usually set up the same way as in the previous frame
+    includedExcess = neededExcess;
+    neededExcess   = glm::vec4(0.0f);
+
+    firstVisibleArea = VisibleArea(mvp);
+    preparedMVP      = mvp;
+    cullSprites();
+
+    updateDebugText();
+}
+
+// The image doesn't always move together with the camera
+#define EXCESS_TOLERANCE 0.02f
+
+void Renderer::includeVisibleArea(const kmMat4& mvp) {
+    if (std::memcmp(&mvp, &preparedMVP, sizeof(kmMat4)) == 0)
+        return;
+
+    preparedMVP = mvp;
+
+    auto excess = firstVisibleArea.getExcess(VisibleArea(mvp));
+    if (excess == glm::vec4(0.0f))
+        return;
+
+    neededExcess = glm::max(neededExcess, excess + EXCESS_TOLERANCE);
+    if (glm::all(glm::lessThanEqual(excess, includedExcess)))
+        return;
+
+    includedExcess = glm::max(includedExcess, neededExcess);
+
+    // Everything before this still has to be drawn with what is in there right now
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
+    cullSprites();
+}
+
+void Renderer::cullSprites() {
+    auto visibleArea = firstVisibleArea;
+    visibleArea.grow(includedExcess);
+
+    gameState.u_cameraPosition = visibleArea.getPosition();
+    gameState.u_cameraRight    = visibleArea.getRight();
+    gameState.u_cameraUp       = visibleArea.getUp();
+    gameState.u_cameraSize     = visibleArea.getSize();
+    gameStateBuffer->replace(&gameState, sizeof(GameStateBuffer));
+
+    if (spriteStore.getChunkCount() > 0) {
+        cullingTimer.start();
+
+        gameStateBuffer->bindAsUniformBuffer(GAME_STATE_BUFFER_BINDING);
+        colorChannelBuffer->bindAsStorageBuffer(COLOR_CHANNEL_BUFFER_BINDING);
+        groupManager.bindBuffers();
+        areaEffects.bindBuffers();
+        liveSprites.bindForCulling();
+
+        if (spriteStore.hasChunkCulling()) {
+            chunkCullingShader->use();
+            spriteStore.dispatchChunkCulling();
+        }
+
+        cullingShader->use();
+        spriteStore.dispatchCulling();
+
+        cullingTimer.stop();
+    }
+
+    spriteStore.bindForDrawing();
+    liveSprites.bindForDrawing();
+}
+
+//// DRAWING ////
+
+void Renderer::drawBatchNode(CCSpriteBatchNode* original, u8 index) {
+    kmMat4 projection, modelView, mvp;
+    kmGLGetMatrix(KM_GL_PROJECTION, &projection);
+    kmGLGetMatrix(KM_GL_MODELVIEW, &modelView);
+    kmMat4Multiply(&mvp, &projection, &modelView);
+
+    prepareFrame(mvp);
+
+    auto chunks = spriteStore.getChunkRange(index);
+    auto quads  = liveSprites.getRemainingQuads(index);
+
+    if (chunks.count == 0 && quads.count == 0)
+        return;
+
+    includeVisibleArea(mvp);
+    drawingShader->use();
+
+    // Most of the nodes are in the same place
+    if (std::memcmp(&mvp, &currentMVP, sizeof(kmMat4)) != 0) {
+        glUniformMatrix4fv(mvpLocation, 1, GL_FALSE, mvp.mat);
+        currentMVP = mvp;
+    }
+
+    auto setDirectQuadStart = [&](i32 start) {
+        if (currentDirectQuadStart == start)
+            return;
+        glUniform1i(directQuadStartLocation, start);
+        currentDirectQuadStart = start;
+    };
+
+    auto blendFunc = original->getBlendFunc();
+    ccGLBlendFunc(blendFunc.src, blendFunc.dst);
+    ccGLBindTexture2D(original->getTexture()->getName());
+
+    glBindVertexArray(vertexArray);
+
+    if (chunks.count > 0) {
+        setDirectQuadStart(-1);
+        spriteStore.bindDrawCommands();
+        glMultiDrawArraysIndirect(
+            GL_TRIANGLES,
+            (const void*)(usize)(chunks.start * sizeof(DrawCommand)),
+            chunks.count,
+            0
         );
     }
-    
-    log::error("Failed to initialize renderer");
-    delete ren;
-    return nullptr;
-}
 
-Ref<Renderer> Renderer::get() {
-    return currentRenderer;
-}
+    if (quads.count > 0) {
+        setDirectQuadStart(quads.start);
+        glDrawArrays(GL_TRIANGLES, 0, quads.count * 6);
+    }
 
-bool Renderer::useOptimizations() {
-    return !isDebugToolsEnabled();
+    glBindVertexArray(0);
 }
 
 void Renderer::setEnabled(bool enabled) {
-    if (useOptimizations() && !enabled)
+    // There is nothing to go back to when the game doesn't have the objects anymore
+    if (!debugToolsEnabled && !enabled)
         return;
 
     this->enabled = enabled;
-    setVisible(enabled);
-    for (auto node : batchNodes)
-        node->setVisible(enabled);
-    for (auto batch : vanillaBatchNodes)
-        batch->setVisible(!enabled);
+    isOutdated = true;
 
-    if (useOptimizations()) {
-        // For checkpoints
-        layer->m_game2LayerT1->setVisible(true);
-        // For end portal
-        layer->m_gameBlendingLayerT1->setVisible(true);
-        layer->m_gameLayerT1->setVisible(true);
+    for (auto& node : batchNodes) {
+        node->setVisible(enabled);
+        node->getOriginal()->setVisible(!enabled);
     }
 
     updateDebugText();
 }
 
-void Renderer::reset() {
-    groupManager.resetGroupStates();
+void Renderer::hideBatchNodes() {
+    for (auto& node : batchNodes)
+        node->setVisible(false);
+}
+
+//// DEBUGGING ////
+
+void Renderer::setDifferenceModeEnabled(bool enabled) {
+    if (!debugToolsEnabled)
+        return;
+
+    differenceModeEnabled = enabled;
+    if (!enabled) {
+        differenceMode.finish();
+        setEnabled(true);
+    }
+}
+
+void Renderer::toggleDebugText() {
+    debugTextEnabled = !debugTextEnabled;
+    updateDebugText();
+}
+
+void Renderer::updateDebugText() {
+    std::string text;
+
+    if (differenceModeEnabled)
+        text += "Difference mode is enabled (F9 to disable, F7 to hide the level)\n";
+    else if (!enabled)
+        text += "Bismuth renderer is disabled (F8 to enable)\n";
+
+    if (debugTextEnabled) {
+        text += fmt::format("Bismuth renderer {}\n", Mod::get()->getVersion().toVString());
+        text += fmt::format("OpenGL {}\n", (const char*)glGetString(GL_VERSION));
+        text += fmt::format("{}\n", (const char*)glGetString(GL_RENDERER));
+        text += fmt::format(
+            "GPU objects: {} ({} not updated by the game)\n",
+            spriteStore.getObjectCount(), reducedObjectCount
+        );
+        text += fmt::format("GPU sprites: {} in {} chunks\n", spriteStore.getSpriteCount(), spriteStore.getChunkCount());
+        text += fmt::format("Group combinations: {}\n", groupManager.getGroupCombinationCount());
+        text += fmt::format("Game objects: {} ({} active)\n", spriteStore.getLiveObjectCount(), layer->m_activeObjectsCount);
+        text += fmt::format("Game sprites: {}\n", liveSprites.getQuadCount());
+
+        if (debugToolsEnabled)
+            text += "\nDebug tools enabled, all optimizations disabled\n";
+        text += "\nPress F3 to hide this screen\n";
+    }
+
+    debugText->setText(text);
+
+    // This gets drawn after everything else, it would show up as a difference otherwise
+    if (differenceModeEnabled)
+        debugText->setVisible(false);
 }
 
 DECLARE_HOTKEY(KEY_F3, {
@@ -733,3 +917,10 @@ DECLARE_HOTKEY(KEY_F9, {
     if (currentRenderer)
         currentRenderer->setDifferenceModeEnabled(!currentRenderer->isDifferenceModeEnabled());
 })
+
+DECLARE_HOTKEY(KEY_F7, {
+    auto differenceMode = currentRenderer ? currentRenderer->getDifferenceMode() : nullptr;
+    if (differenceMode)
+        differenceMode->toggleBackdrop();
+})
+

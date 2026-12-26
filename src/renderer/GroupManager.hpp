@@ -3,7 +3,9 @@
 #include <Geode/binding/GameObject.hpp>
 #include <common.hpp>
 #include <span>
-#include "SAOBuffer.hpp"
+#include <unordered_map>
+#include "Buffer.hpp"
+#include "../../resources/shaders/headers/shared.h"
 
 /*
     Objects can have up to 10 group ids. Alpha, move, rotate
@@ -32,215 +34,176 @@
 using GroupID = i16;
 using GroupCombinationIndex = u32;
 
-class GroupCombination {
-public:
-    GroupCombination(std::array<GroupID, 10>* groupIds, i32 count);
-    GroupCombination(std::vector<GroupID> groupIds);
-    inline GroupCombination() : count(0) {}
-    inline GroupCombination(const GroupCombination& c) {
-        ids = c.ids;
-        count = c.count;
-    }
+#define GROUP_ID_COUNT 10000
 
-    void removeGroupIdsNotInSet(const std::set<GroupID> maskSet);
+PackedHSV packHSV(const cocos2d::ccHSVValue& hsv);
 
-    inline GroupCombination(GameObject* object)
-        : GroupCombination(object->m_groups, object->m_groupCount) {}
+struct GroupCombination {
+    // Sorted from low to high, unused places are 0
+    std::array<GroupID, 10> ids = {};
 
-    // This function is important for this class to be used as a key in std::map
-    GEODE_INLINE bool operator<(const GroupCombination& o) const {
-        if (count < o.count) return true;
-        if (count > o.count) return false;
+    /*
+        The game keeps two versions of the movement of a group. One is meant
+        for objects that get used by other triggers and is applied every step,
+        the other one is for everything else and is applied once per frame.
+    */
+    bool isStatic = false;
 
-        for (i32 i = 0; i < count; i++) {
-            if (ids[i] < o.ids[i]) return true;
-            if (ids[i] > o.ids[i]) return false;
-        }
-        return false;
-    }
+    // Class of all the area targets, see AreaTargets
+    u32 areaClass = 0;
 
-    GEODE_INLINE std::span<GroupID> getSpan() {
-        return std::span<GroupID>(ids.data(), &ids[count]);
-    }
+    GroupCombination() = default;
+    GroupCombination(GameObject* object, bool isStatic, u32 areaClass = 0);
 
-    GEODE_INLINE std::span<const GroupID> getSpan() const {
-        return std::span<const GroupID>(ids.data(), &ids[count]);
-    }
+    std::span<const GroupID> getIds() const;
 
-    GEODE_INLINE i32 getCount() const { return count; }
-
-    operator std::string() const;
-
-private:
-    i32 count;
-    std::array<GroupID, 10> ids;
+    bool operator==(const GroupCombination&) const = default;
 };
 
-class Renderer;
+template <>
+struct std::hash<GroupCombination> {
+    std::size_t operator()(const GroupCombination& comb) const noexcept;
+};
 
-struct StoredGroupStates {
-    std::vector<GroupCombinationState> groupStates;
-    std::vector<bool> isGroupToggledOn;
+/*
+    This is GroupCombinationState but with enough precision
+    to have thousands of small movements added to it.
+*/
+struct GroupTransformState {
+    glm::dmat2 positionalTransform = glm::dmat2(1.0);
+    glm::dmat2 localTransform      = glm::dmat2(1.0);
+    glm::dmat2 scaleTransform      = glm::dmat2(1.0);
+    glm::dvec2 offset      = glm::dvec2(0.0);
+    glm::dvec2 objectScale = glm::dvec2(1.0);
 };
 
 class GroupManager {
 public:
-    inline GroupManager(Renderer& renderer)
-        : renderer(renderer) {}
-
-    ~GroupManager();
-
-    void initWithObjects(cocos2d::CCArray* objects);
-    
     /*
         Objects with the same group ids always have
         the same group combination index
     */
-    GroupCombinationIndex getGroupCombinationIndexForObject(GameObject* object);
+    GroupCombinationIndex addObject(GameObject* object, bool isStatic, u32 areaClass = 0);
 
-    /*
-        Objects that are affected by the same transforming
-        triggers (move, rotate, scale, follow, ...) always
-        have the same transform combination index
-    */
-    GroupCombinationIndex getTransformCombinationIndexForObject(GameObject* object);
+    // Has to be called after all the objects have been added
+    void finish();
 
-    inline GroupCombinationIndex getFirstGroupIndexOfTransformIndex(GroupCombinationIndex transformIndex) const {
-        return firstGroupIndexPerTransformIndex[transformIndex];
-    }
+    inline u32 getGroupCombinationCount() const { return groupCombinations.size(); }
 
-    inline GroupID getMaxGroupId() const { return maxGroupId; }
+    inline const std::vector<GroupCombination>& getGroupCombinations() const { return groupCombinations; }
 
-    inline u32 getGroupCombinationCount() const { return groupCombinationCount; }
-    inline u32 getTransformCombinationCount() const { return transformCombinationCount; }
+    // Which area effects are applied to a group combination, this can't change while playing
+    void setAreaClass(GroupCombinationIndex index, u32 areaClass);
 
-    inline void bindGroupStateBuffers() {
-        groupStateBuffer->bindAsStorageBuffer(GROUP_STATE_BUFFER_BINDING);
-        if (pulseEntryBuffer)
-            pulseEntryBuffer->bindAsStorageBuffer(PULSE_ENTRY_BUFFER_BINDING);
-    }
+    void bindBuffers();
 
-    inline isize getGroupStateBufferSize() { return groupCombinationCount * sizeof(GroupCombinationState); }
-
-    inline std::span<GroupCombinationState> getGroupStates() {
-        return { groupStates, groupStates + getGroupCombinationCount() };
-    }
-
-    inline const std::set<GameObject*>& getVanillaRotateGroup(GroupID id) { return vanillaRotateGroups[id]; }
-
-    void fetchVanilaRotateGroups();
-
-    void updateGroupStateBuffer();
-
-    void storeGroupStates(StoredGroupStates& storage);
-
-    void restoreGroupStates(StoredGroupStates& storage);
+    // Sends everything that changed to the GPU. Positions are the most accurate around the focus.
+    void updateBuffers(GJEffectManager* effectManager, const glm::dvec2& focus);
 
     void storeCheckpoint(CheckpointObject* checkpoint);
 
-    void restoreCheckpoint(CheckpointObject* checkpoint);
+    void restoreCheckpoint(CheckpointObject* checkpoint, GJEffectManager* effectManager);
 
     void removeCheckpoint(CheckpointObject* checkpoint);
 
     //// TRIGGER ACTIONS ////
 
-    void moveGroup(GroupID groupId, float deltaX, float deltaY);
+    void moveGroup(GroupID groupId, double deltaX, double deltaY);
 
-    void rotateGroup(
+    void moveGroup(GroupID groupId, const glm::dvec2& staticDelta, const glm::dvec2& optimizedDelta);
+
+    void rotateGroup(GroupID groupId, double angle);
+
+    void rotateGroupAround(
         GroupID groupId,
-        float angle,
-        bool lockObjectRotation,
-        std::optional<glm::vec2> centerPoint = std::nullopt
+        const glm::dvec2& center,
+        const glm::dvec2& extraMove,
+        double angle,
+        double objectAngle
     );
 
-    void scaleGroup(
+    /*
+        The transform is applied to the distance between the
+        object and the center, just like how the game does it.
+    */
+    void transformGroupAround(
         GroupID groupId,
-        glm::vec2 scale,
-        bool moveOnly,
-        std::optional<glm::vec2> centerPoint = std::nullopt
+        const glm::dvec2& center,
+        const glm::dvec2& extraMove,
+        const cocos2d::CCAffineTransform& transform
     );
 
-    void toggleGroup(GroupID groupId, bool visible);
+    // Same as above, but leaves the scale of the objects alone
+    void moveGroupAround(
+        GroupID groupId,
+        const glm::dvec2& center,
+        const glm::dvec2& extraMove,
+        const cocos2d::CCAffineTransform& transform,
+        double objectAngle
+    );
+
+    void scaleGroup(GroupID groupId, double scaleX, double scaleY);
 
     //// RESET ////
 
     void resetGroupStates();
 
 private:
-    void addGroupCombination(GroupCombination& comb, GroupCombinationIndex index);
+    std::span<const GroupCombinationIndex> getCombinationsOfGroup(GroupID groupId) const;
 
-    void updateAlphaValues();
+    // Things that can be different from what the GPU has
+    enum Change : u8 {
+        CHANGE_TRANSFORM = 1,
+        CHANGE_OPACITY   = 2,
+        CHANGE_OTHER     = 4
+    };
 
-    void updatePulseEntries();
+    inline void markChanged(GroupCombinationIndex index, Change change) {
+        if (changes[index] == 0)
+            changedCombinations.push_back(index);
+        changes[index] |= change;
+    }
 
-    void pulseEntryBufferEnsureSize(usize size);
+    void updateOpacities(GJEffectManager* effectManager);
+
+    void uploadChanges(const glm::dvec2& focus);
+
+    void updatePulseEntries(GJEffectManager* effectManager);
 
 private:
-    Renderer& renderer;
+    std::unordered_map<GroupCombination, GroupCombinationIndex> groupCombinationIndicies;
+    std::vector<GroupCombination> groupCombinations;
+
+    /*
+        Every group combination a group is part of. This is one big list
+        that is ordered by group id. The first list tells where the
+        combinations of a group start in the second one.
+    */
+    std::vector<u32> groupCombinationStarts;
+    std::vector<GroupCombinationIndex> groupCombinationList;
+
+    // Every group that is used by at least one object, from low to high
+    std::vector<GroupID> usedGroups;
 
     //// VARIABLES OF THE CURRENT GROUP STATES ////
 
-    // GroupCombinationState struct can be found in resources/shaders/shared.h
-    GroupCombinationState* groupStates;
+    std::vector<GroupTransformState> transformStates;
+    std::vector<GroupCombinationState> groupStates;
     UPtr<Buffer> groupStateBuffer = nullptr;
 
+    std::vector<u8> changes;
+    std::vector<GroupCombinationIndex> changedCombinations;
+
+    std::vector<float> groupOpacities;
+    // The part of the opacity that comes from alpha triggers
+    std::vector<float> triggerOpacities;
+    std::vector<GroupID> transparentGroups;
+
+    std::vector<PulseEntry> pulseEntries;
+    std::vector<GroupCombinationIndex> pulsingCombinations;
     UPtr<Buffer> pulseEntryBuffer = nullptr;
-
-    std::vector<bool> isGroupToggledOn;
-
-    //// VARIABLES FOR COMBINING GROUP ALPHA ////
-
-    std::vector<u32> alphaIndiciesPerGroupCombinationIndex;
-    std::vector<u32> alphaIndexGroupIdFastStructure;
-    std::vector<float> alphaValuesPerGroupId;
-    std::vector<float> alphaValuesPerAlphaIndex;
 
     //// CHECKPOINT STORAGE ////
 
-    std::unordered_map<CheckpointObject*, StoredGroupStates> storedCheckpointGroupStates;
-    
-    //// PRE-PROCESSED GROUP INFO ////
-
-    u32 groupCombinationCount;
-    std::vector<GroupCombination> groupCombinations;
-    std::map<GroupCombination, GroupCombinationIndex> groupCombinationIndicies;
-
-    u32 transformCombinationCount;
-    std::map<GroupCombination, u32> transformCombinationIndicies;
-
-    u32 alphaIndiciesCount;
-    std::map<GroupCombination, u32> alphaIndicies;
-
-    std::vector<GroupCombinationIndex> firstGroupIndexPerTransformIndex;
-
-    /*
-        This is a vector with the index being a group id and the value being
-        an array of all group combination indicies it belongs to.
-
-        This is used for fast lookup to see which group combinations
-        need to be changed when a group id gets affected.
-    */
-    std::vector<std::vector<GroupCombinationIndex>> groupCombinationIndiciesPerGroupId;
-
-    GroupID maxGroupId = 0;
-
-    // This is all the group ids used by objects
-    std::set<GroupID> usedGroupIds;
-
-    /*
-        This is all the group ids that are the target
-        of a transforming trigger like move, rotate and scale.
-    */
-    std::set<GroupID> transformGroupIds;
-
-    std::set<GroupID> alphaGroupIds;
-
-    /*
-        These are groups with objects that have to rotate
-        with vanilla code. Otherwise, it may cause physics
-        inconsistencies.
-    */
-    std::vector<std::set<GameObject*>> vanillaRotateGroups;
-
-    std::mutex mutex;
+    std::unordered_map<CheckpointObject*, std::vector<GroupTransformState>> storedCheckpoints;
 };

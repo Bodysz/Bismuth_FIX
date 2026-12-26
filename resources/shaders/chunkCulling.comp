@@ -1,0 +1,93 @@
+#extension GL_ARB_shading_language_include:require
+
+/*
+    Most of the level is nowhere near the screen. This finds the chunks
+    that could have something on screen, so that 'objectCulling.comp'
+    doesn't have to look at the sprites of all the other ones.
+*/
+
+#define CULLING_SHADER
+#include "shared.h"
+#include "visibility.h"
+
+layout (local_size_x = CHUNK_CULLING_GROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+//// INPUTS ////
+READONLY_BUFFER(CHUNK_PART_BUFFER_BINDING) ChunkPartBuffer {
+    ChunkPart u_chunkParts[];
+};
+
+READONLY_BUFFER(LIVE_PART_BUFFER_BINDING) LivePartBuffer {
+    LivePart u_liveParts[];
+};
+
+//// OUTPUTS ////
+STORAGE_BUFFER(CHUNK_BUFFER_BINDING) ChunkBuffer {
+    Chunk u_chunks[];
+};
+
+WRITEONLY_BUFFER(DRAW_COMMAND_BUFFER_BINDING) DrawCommandBuffer {
+    DrawCommand u_drawCommands[];
+};
+
+STORAGE_BUFFER(CHUNK_DISPATCH_BUFFER_BINDING) ChunkDispatchBuffer {
+    DispatchCommand u_dispatch;
+};
+
+/*
+    This has to do the same checks as the ones that are done for every sprite.
+    It doesn't matter if a chunk turns out to be empty, but no chunk with
+    something on screen can be left out.
+*/
+bool isPartVisible(ChunkPart part) {
+    if ((part.extent & CHUNK_PART_IS_LIVE) != 0u)
+        return u_liveParts[part.extent & ~CHUNK_PART_IS_LIVE].quadCount != 0u;
+
+    GroupCombinationState state = u_groupCombinationStates[part.groupAndRadius & DRAW_ENTRY_GROUP_MASK];
+
+    if (state.opacity < 0.0)
+        return false;
+
+    uint radiusCode = part.groupAndRadius >> DRAW_ENTRY_GROUP_BITS;
+    if (radiusCode == DRAW_ENTRY_NEVER_CULL)
+        return true;
+
+    mat2 transform = state.positionalTransform;
+    vec2 position  = getGroupedPosition(state, part.center);
+    vec2 extent    = vec2(part.extent & 0xffffu, part.extent >> 16) * CHUNK_PART_EXTENT_STEP;
+
+    // The box around the transformed box, slightly bigger because of rounding errors
+    extent = abs(transform[0]) * extent.x + abs(transform[1]) * extent.y + CHUNK_PART_MARGIN;
+
+    uint areaList = state.areaClass != 0u ? u_areaLists[AREA_LIST_OF_CLASS(state.areaClass)] : 0u;
+    if (areaList != 0u) {
+        float reach = uintBitsToFloat(u_areaLists[areaList + 2u]);
+        return reach < 0.0 || isInActiveSection(position, extent + reach);
+    }
+
+    float radius = float(radiusCode) * DRAW_ENTRY_RADIUS_STEP * state.cullScale * u_cullScale;
+
+    return isInActiveSection(position, extent) &&
+           (u_canObjectsMove != MOVEMENT_NONE || isOnScreen(position, extent, radius));
+}
+
+void main() {
+    uint chunkIndex = gl_GlobalInvocationID.x;
+    if (chunkIndex >= u_dispatch.chunkCount)
+        return;
+
+    uint partStart = u_chunks[chunkIndex].partStart;
+    uint partCount = u_chunks[chunkIndex].partCount;
+    bool isVisible = partCount == 0u;
+
+    for (uint i = 0u; i < partCount && !isVisible; i++) {
+        // Some drivers don't accept it if this gets passed on directly
+        ChunkPart part = u_chunkParts[partStart + i];
+        isVisible = isPartVisible(part);
+    }
+
+    if (isVisible)
+        u_chunks[atomicAdd(u_dispatch.groupCountX, 1u)].visibleChunk = chunkIndex;
+    else
+        u_drawCommands[chunkIndex] = DrawCommand(0u, 0u, 0u, 0u);
+}
