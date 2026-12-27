@@ -23,8 +23,17 @@ public:
     // Whether enough time has passed since the last one
     bool isDue();
 
-    // Both of the images have four bytes per pixel, starting from the bottom left
-    void add(const std::vector<u8>& vanilla, const std::vector<u8>& bismuth, u32 width, u32 height);
+    /*
+        All of the images have four bytes per pixel, starting from the bottom left.
+        The game has drawn the first two of them, they are not always the same.
+    */
+    void add(
+        const std::vector<u8>& firstVanilla,
+        const std::vector<u8>& vanilla,
+        const std::vector<u8>& bismuth,
+        u32 width,
+        u32 height
+    );
 
 private:
     enum class Kind {

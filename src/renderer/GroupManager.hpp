@@ -75,7 +75,24 @@ struct GroupTransformState {
     glm::dmat2 scaleTransform      = glm::dmat2(1.0);
     glm::dvec2 offset      = glm::dvec2(0.0);
     glm::dvec2 objectScale = glm::dvec2(1.0);
+
+    /*
+        What the game has as the angle of an object for every start angle. These need
+        to have the same rounding errors. They aren't a number if the angle isn't known.
+    */
+    std::array<float, START_ANGLE_COUNT> angles;
+    // In degrees, since the game worked out the angles for the last time
+    float rotation = 0.0f;
+
+    GroupTransformState();
+
+    void addAngle(float angle);
+    void forgetAngles();
+    u32 getDirections() const;
 };
+
+// Which one of the angles above it is starting from 1, or 0 if it's something else
+u32 getStartAngleIndex(float angle);
 
 class GroupManager {
 public:

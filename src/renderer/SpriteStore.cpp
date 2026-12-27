@@ -192,6 +192,9 @@ void SpriteStore::addObject(
         .area = area
     });
     objectStates.push_back({ .fadeMargin = object->m_fadeMargin });
+
+    if (hasSources)
+        instanceIndices.emplace(object, instanceCount);
     instanceCount++;
 
     objects.push_back(sorted);
@@ -671,6 +674,7 @@ u32 SpriteStore::getObjectInfo(GameObject* object, GameObject* colorOwner, u32 p
     if (object->m_glowColorIsLBG)   info.flags |= OBJECT_FLAG_IS_GLOW_COLOR_LBG;
     if (object->m_cantColorGlow)    info.flags |= OBJECT_FLAG_HAS_STATIC_GLOW_COLOR;
     if (!object->m_canRotateFree)   info.flags |= OBJECT_FLAG_CANT_ROTATE;
+    else info.flags |= getStartAngleIndex(object->m_startRotationX) << OBJECT_FLAGS_START_ANGLE_SHIFT;
     if (object->m_isObjectBlack)    info.flags |= OBJECT_FLAG_IS_BLACK;
     if (object->m_customSpriteColor) info.flags |= OBJECT_FLAG_PULSES_AS_DETAIL;
     if (object->m_colorSprite)      info.flags |= OBJECT_FLAG_HAS_DETAIL;
@@ -1235,6 +1239,13 @@ void SpriteStore::bindDrawCommands() {
 const SpriteStore::Source* SpriteStore::getSource(CCSprite* sprite) const {
     auto it = sourceIndices.find(sprite);
     return it != sourceIndices.end() ? &sources[it->second] : nullptr;
+}
+
+std::optional<u32> SpriteStore::getInstance(GameObject* object) const {
+    auto it = instanceIndices.find(object);
+    if (it == instanceIndices.end())
+        return std::nullopt;
+    return it->second;
 }
 
 std::vector<SpriteStore::DrawnSprite> SpriteStore::readDrawnSprites() {

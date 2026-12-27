@@ -59,7 +59,32 @@ bool DifferenceReport::isDue() {
     return true;
 }
 
-void DifferenceReport::add(const std::vector<u8>& vanilla, const std::vector<u8>& bismuth, u32 width, u32 height) {
+struct ImageDifference {
+    u64 total = 0;
+    u32 pixels = 0;
+};
+
+static ImageDifference compareImages(const std::vector<u8>& a, const std::vector<u8>& b) {
+    ImageDifference ret;
+
+    for (usize i = 0; i < a.size(); i += 4) {
+        i32 difference = 0;
+        for (usize c = 0; c < 3; c++)
+            difference = std::max(difference, std::abs(a[i + c] - b[i + c]));
+        ret.total  += difference;
+        ret.pixels += difference > PIXEL_TOLERANCE;
+    }
+
+    return ret;
+}
+
+void DifferenceReport::add(
+    const std::vector<u8>& firstVanilla,
+    const std::vector<u8>& vanilla,
+    const std::vector<u8>& bismuth,
+    u32 width,
+    u32 height
+) {
     auto layer = renderer.getPlayLayer();
     place = fmt::format(
         "{:.3f}\t{:.2f}\t{:.1f}",
@@ -70,25 +95,20 @@ void DifferenceReport::add(const std::vector<u8>& vanilla, const std::vector<u8>
 
     compareSprites();
 
-    u64 total = 0;
-    u32 different = 0;
-    for (usize i = 0; i < vanilla.size(); i += 4) {
-        i32 difference = 0;
-        for (usize c = 0; c < 3; c++)
-            difference = std::max(difference, std::abs(vanilla[i + c] - bismuth[i + c]));
-        total     += difference;
-        different += difference > PIXEL_TOLERANCE;
-    }
+    auto difference = compareImages(vanilla, bismuth);
+    auto expected   = compareImages(vanilla, firstVanilla);
 
     float pixels = (float)width * height;
-    float share  = different / pixels;
+    float share  = difference.pixels / pixels;
 
-    file << fmt::format("{}\tframe\t{:.4f}%\t{:.4f}", place, share * 100.0f, total / pixels);
+    file << fmt::format("{}\tframe\t{:.4f}%\t{:.4f}", place, share * 100.0f, difference.total / pixels);
     for (usize i = 0; i < counts.size(); i++)
         file << '\t' << KIND_NAMES[i] << ' ' << counts[i];
 
     const auto& state = layer->m_gameState;
-    file << fmt::format("\tcamera {:.2f},{:.2f} zoom {:.3f}\n", state.m_cameraPosition.x, state.m_cameraPosition.y, state.m_cameraZoom);
+    file << fmt::format("\tcamera {:.2f},{:.2f} zoom {:.3f}", state.m_cameraPosition.x, state.m_cameraPosition.y, state.m_cameraZoom);
+    // How different the game is from itself
+    file << fmt::format("\tgame {:.4f}%\n", expected.pixels / pixels * 100.0f);
 
     bool isWorse = share > lastImageShare * 3.0f;
     if (

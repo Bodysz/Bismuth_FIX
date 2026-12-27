@@ -33,6 +33,9 @@ using namespace geode::prelude;
 #define CENTER_PLAYER_1 -1
 #define CENTER_PLAYER_2 -2
 
+// The game stops counting sections after this
+#define MAX_SECTION_POSITION 1e7f
+
 AreaEffects::AreaEffects(GJBaseGameLayer* layer, GroupManager& groupManager)
     : layer(layer), groupManager(groupManager) {}
 
@@ -68,11 +71,17 @@ u32 AreaEffects::addObject(GameObject* object, const AreaTargets& targets) {
             .parentCombination = getCombination(entry->parent),
             .centerCombination = getCombination(entry->center),
             .parentVariance    = getVarianceIndex(entry->parent),
-            ._unused           = 0
+            .parentInstance    = AREA_PARENT_NOT_SHOWN
         });
     }
 
     return ret | (it->second << AREA_VARIANCE_BITS);
+}
+
+void AreaEffects::setInstance(GameObject* object, u32 instance) {
+    auto it = clusterIndices.find(object);
+    if (it != clusterIndices.end())
+        clusters[it->second - 1].parentInstance = instance;
 }
 
 void AreaEffects::finish(const AreaTargets& targets) {
@@ -103,6 +112,11 @@ void AreaEffects::finish(const AreaTargets& targets) {
         }
 
         groupManager.setAreaClass(i, it->second);
+    }
+
+    for (auto [parent, index] : clusterIndices) {
+        if (clusters[index - 1].parentInstance == AREA_PARENT_NOT_SHOWN)
+            liveParents.push_back({ parent, index - 1 });
     }
 
     // These have to contain something
@@ -150,6 +164,17 @@ void AreaEffects::beginFrame() {
     u32 step   = layer->m_gameState.m_commandIndex;
     isSameStep = step == lastStep;
     lastStep   = step;
+    enterEdge  = layer->m_gameState.m_cameraLastPosition.x + layer->m_cameraWidth;
+
+    for (auto [parent, index] : liveParents) {
+        u32 state     = parent->m_isActivated ? AREA_PARENT_SHOWN : AREA_PARENT_NOT_SHOWN;
+        auto& current = clusters[index].parentInstance;
+        if (current == state)
+            continue;
+
+        current = state;
+        clusterBuffer->write(&current, sizeof(current), index * sizeof(AreaCluster) + offsetof(AreaCluster, parentInstance));
+    }
 }
 
 void AreaEffects::shuffleVariance() {
@@ -241,7 +266,8 @@ AreaEffect AreaEffects::createEffect(EnterEffectInstance* instance, u32 type, co
         .flags          = type,
         .curve          = 0,
         .curveSteps     = 0.0f,
-        .values         = glm::vec4(0.0f)
+        .values         = glm::vec4(0.0f),
+        .sections       = glm::vec4(0.0f)
     };
 
     switch (type) {
@@ -300,6 +326,46 @@ AreaEffect AreaEffects::createEffect(EnterEffectInstance* instance, u32 type, co
     return ret;
 }
 
+static float getSection(float position, float factor) {
+    // Without a length or an offset there is nothing in reach at all
+    if (std::isnan(position))
+        return INT32_MIN;
+    return (int)(std::clamp(position, 0.0f, MAX_SECTION_POSITION) * factor);
+}
+
+void AreaEffects::limitSections(AreaEffect& effect, EnterEffectInstance* instance, const glm::vec2& center) const {
+    auto object = instance->m_gameObject;
+
+    bool isHorizontal = object->m_directionType == 1;
+    bool isVertical   = object->m_directionType == 2;
+
+    // Effects with a direction go on forever on one side
+    bool isHighOpen = object->m_inbound;
+    bool isLowOpen  = isHorizontal || isVertical ? object->m_inbound == object->m_twoDirections : object->m_inbound;
+
+    if (isLowOpen && isHighOpen)
+        return;
+
+    int range   = instance->m_lengthVariance + instance->m_length + instance->m_offset + instance->m_offsetVariance;
+    float reach = 1.0f / std::min(std::abs(instance->m_modFront), std::abs(instance->m_modBack)) * (float)range;
+
+    const glm::vec2 factor = { layer->m_sectionXFactor, layer->m_sectionYFactor };
+    glm::vec4 sections;
+
+    for (int i = 0; i < 2; i++) {
+        bool isIgnored = i == 0 ? isVertical : isHorizontal;
+
+        float low  = isIgnored || isLowOpen  ? 0.0f                 : center[i] - reach;
+        float high = isIgnored || isHighOpen ? MAX_SECTION_POSITION : center[i] + reach;
+
+        sections[i]     = getSection(low, factor[i]);
+        sections[i + 2] = getSection(high, factor[i]);
+    }
+
+    effect.sections = sections;
+    effect.flags   |= AREA_FLAG_HAS_SECTIONS;
+}
+
 void AreaEffects::onUpdate(EnterEffectInstance* instance) {
     if (!isUpdating || !instance->m_gameObject)
         return;
@@ -309,7 +375,8 @@ void AreaEffects::onUpdate(EnterEffectInstance* instance) {
 
     bool isDirectional = object->m_directionType != 0;
 
-    glm::vec2 center = getCenter(instance, currentType);
+    const glm::vec2 origin = getCenter(instance, currentType);
+    glm::vec2 center = origin;
     center.x += instance->m_offset;
     center.y += isDirectional ? instance->m_offset : instance->m_offsetY;
 
@@ -331,6 +398,9 @@ void AreaEffects::onUpdate(EnterEffectInstance* instance) {
         effect.values.z = object->m_relativeFade;
         effect.values.w = 0.0f;
     }
+
+    if (type != AREA_TYPE_FADE && type != AREA_TYPE_TINT)
+        limitSections(effect, instance, origin);
 
     activeEffects[type].push_back({
         .affected = {
@@ -371,7 +441,7 @@ void AreaEffects::addEnterEffects() {
 
             // Everything goes the other way on the left side
             float direction = isEntering ? -1.0f : 1.0f;
-            float edge      = state.m_cameraLastPosition.x + (isEntering ? layer->m_cameraWidth : 0.0f);
+            float edge      = isEntering ? enterEdge : state.m_cameraLastPosition.x;
 
             for (auto& instance : effects) {
                 auto object = instance.m_gameObject;

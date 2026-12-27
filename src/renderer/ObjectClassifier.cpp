@@ -20,7 +20,7 @@ using namespace geode::prelude;
 
 // How far objects can drift before they are left to the game, and how many of them that can be
 #define DRIFT_LIMIT        0.03f
-#define DRIFT_OBJECT_LIMIT 2500
+#define DRIFT_OBJECT_LIMIT 4000
 
 ObjectClassifier::ObjectClassifier(PlayLayer* layer, BatchNodeTable& nodeTable)
     : layer(layer), nodeTable(nodeTable)
@@ -125,12 +125,50 @@ static float getGrowth(EffectGameObject* trigger) {
     The game rounds the position of every object to a float each step a group is being
     rotated or scaled. That's not much, but it adds up. Far into a level the objects end
     up visibly out of place, each one of them in a different direction.
+
+    It's a lot worse when a group turns slowly. An object moves by nearly the same amount
+    every step then, so it gets rounded the same way over and over again.
 */
-static float getDrift(EffectGameObject* trigger, CCPoint center) {
+static float getDrift(EffectGameObject* trigger, CCPoint center, float radius) {
     float steps = std::max(trigger->m_duration * STEPS_PER_SECOND, 1.0f);
     float precision = getFloatPrecision(std::max(std::abs(center.x), std::abs(center.y)));
 
-    return precision * std::sqrt(steps * getGrowth(trigger) / 12.0f);
+    // The number of steps in a row that are rounded in the same direction
+    float repeats = 1.0f;
+    if (trigger->m_objectID == ROTATE_TRIGGER_ID) {
+        float angle  = glm::radians(trigger->m_rotationDegrees + trigger->m_times360 * 360.0f) / steps;
+        float change = radius * angle * angle;
+        if (change > 0.0f)
+            repeats = std::clamp(precision / change, 1.0f, steps);
+    }
+
+    return precision * std::sqrt(steps * repeats * getGrowth(trigger) / 12.0f);
+}
+
+// How far away the objects of a group usually are from a point
+float ObjectClassifier::getGroupRadius(int id, CCPoint center) {
+    if ((usize)id >= layer->m_groups.size() || !layer->m_groups[id])
+        return 0.0f;
+
+    auto [it, isNew] = groupShapes.try_emplace(id);
+    auto& shape = it->second;
+
+    if (isNew) {
+        glm::dvec2 sum { 0.0 };
+        double squares = 0.0;
+        for (auto object : CCArrayExt<GameObject*, false>(layer->m_groups[id])) {
+            auto position = glm::dvec2(ccPointToGLM(object->m_startPosition));
+            sum     += position;
+            squares += glm::dot(position, position);
+        }
+
+        double count = std::max(layer->m_groups[id]->count(), 1u);
+        shape.middle = sum / count;
+        shape.spread = squares / count - glm::dot(shape.middle, shape.middle);
+    }
+
+    auto offset = shape.middle - glm::dvec2(ccPointToGLM(center));
+    return std::sqrt(std::max(shape.spread + glm::dot(offset, offset), 0.0));
 }
 
 void ObjectClassifier::addDriftingGroup(EffectGameObject* trigger) {
@@ -142,7 +180,8 @@ void ObjectClassifier::addDriftingGroup(EffectGameObject* trigger) {
     if (!center)
         return;
 
-    float drift = getDrift(trigger, center->m_startPosition);
+    float radius = getGroupRadius(id, center->m_startPosition);
+    float drift  = getDrift(trigger, center->m_startPosition, radius);
     if (drift > DRIFT_LIMIT)
         driftingGroups.push_back({ drift, id });
 }

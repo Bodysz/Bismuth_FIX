@@ -64,13 +64,19 @@ uint getStateAge(uint state) {
 #define COLOR_STATE_IS_BLACK  0x1u
 #define COLOR_STATE_WAS_BLACK 0x2u
 
-#define GLOW_STATE_OPACITY(S)      ((S) & 0xffu)
-#define GLOW_STATE_IS_BLACK        0x100u
-#define GLOW_STATE_IS_STUCK        0x200u
-#define GLOW_STATE_WAS_TRANSPARENT 0x400u
+// Objects start out with all of their opacity
+#define GLOW_STATE_OPACITY(S) (255u - ((S) & 0xffu))
+#define GLOW_STATE_IS_BLACK   0x100u
+#define GLOW_STATE_IS_OFF     0x200u
+// The object can't be seen anymore
+#define GLOW_STATE_IS_ALONE   0x400u
 
-#define MIRROR_ATTEMPT(S) ((S) & 0x3fu)
-#define MIRROR_ORDER(S)   (((S) >> 8) & 3u)
+#define VISIBILITY_IS_SHOWN  0x1u
+#define VISIBILITY_WAS_SHOWN 0x2u
+
+#define SLOT_ATTEMPT(S) ((S) & 0x3fu)
+#define SLOT_ORDER(S)   (((S) >> 8) & 3u)
+
 #define MIRROR_X_AXIS     0x40u
 #define MIRROR_Y_AXIS     0x80u
 #define MIRROR_BOTH_AXES  (MIRROR_X_AXIS | MIRROR_Y_AXIS)
@@ -88,11 +94,9 @@ vec2 getAxisSigns(uint axes) {
 #define ENTER_FROM_BOTTOM 6u
 #define ENTER_FROM_LEFT   7u
 #define ENTER_FROM_RIGHT  8u
-#define ENTER_CHAOTIC     11u
 #define ENTER_NONE        14u
 #define ENTER_CUSTOM      15u
 
-const float ENTER_EDGE     = 70.0;
 const float ENTER_DISTANCE = 100.0;
 
 // Objects that pulse to the song can get slightly bigger than their scale
@@ -111,6 +115,22 @@ shared uint s_offsets[INVOCATION_COUNT];
 
 //// AREA EFFECTS ////
 
+// Whether the object was there in the previous frame
+bool wasShown(uint instanceIndex) {
+    uint state = u_objectStates[instanceIndex].visibility;
+    uint age   = getStateAge(state);
+
+    // Another sprite of the object could have been here already
+    if (age == 0u)
+        return (state & VISIBILITY_WAS_SHOWN) != 0u;
+    return age == 1u && (state & VISIBILITY_IS_SHOWN) != 0u;
+}
+
+void markAsShown(uint instanceIndex) {
+    u_objectStates[instanceIndex].visibility =
+        VISIBILITY_IS_SHOWN | (wasShown(instanceIndex) ? VISIBILITY_WAS_SHOWN : 0u) | (u_frame << 16);
+}
+
 /*
     What area triggers and custom enter effects did to an
     object, except for everything that has to do with its color.
@@ -118,6 +138,10 @@ shared uint s_offsets[INVOCATION_COUNT];
 struct AreaState {
     // Applied after the rotation of the object
     mat2 transform;
+    // In radians, how far area triggers turned it. That can be more than a full turn
+    float angle;
+    // The game worked out the angle again after scaling it together with its parent
+    bool hasNewAngle;
     // Applied before the rotation of the object
     vec2 scale;
     float opacity;
@@ -132,20 +156,35 @@ struct AreaState {
 
     uint enterList;
     bool hasCustomEnter;
+    float enterRotation;
     vec2 enterPosition;
 };
 
-void applyAreaEffects(uint list, ObjectInstance object, bool canRotate, inout vec2 position, inout AreaState area) {
+void applyAreaEffects(
+    uint list,
+    uint instanceIndex,
+    ObjectInstance object,
+    bool canRotate,
+    inout vec2 position,
+    inout AreaState area
+) {
     uint clusterIndex = object.area >> AREA_VARIANCE_BITS;
 
     AreaCluster cluster;
     vec2 center = vec2(0.0);
+
+    bool isShown       = wasShown(instanceIndex);
+    bool isParentShown = isShown;
 
     if (clusterIndex != 0u) {
         cluster = u_areaClusters[clusterIndex - 1u];
         center  = getGroupedPosition(u_groupCombinationStates[cluster.centerCombination], cluster.centerPosition);
         area.parentPosition = getGroupedPosition(u_groupCombinationStates[cluster.parentCombination], cluster.parentPosition);
         area.parentVariance = getVarianceStart(cluster.parentVariance);
+
+        isParentShown = cluster.parentInstance >= AREA_PARENT_NOT_SHOWN
+            ? cluster.parentInstance == AREA_PARENT_SHOWN
+            : wasShown(cluster.parentInstance);
     }
 
     uint first = list + AREA_LIST_HEADER_SIZE;
@@ -165,7 +204,8 @@ void applyAreaEffects(uint list, ObjectInstance object, bool canRotate, inout ve
         vec2 origin   = isLinked ? area.parentPosition : position;
         uint variance = isLinked ? area.parentVariance : area.variance;
 
-        float value = getAreaValue(effect, origin, variance);
+        bool isReached = isInAreaSections(effect, origin, isLinked ? isParentShown : isShown);
+        float value    = isReached ? getAreaValue(effect, origin, variance) : 1.0;
 
         if (type == AREA_TYPE_FADE) {
             // Nothing moves anymore after this
@@ -194,7 +234,7 @@ void applyAreaEffects(uint list, ObjectInstance object, bool canRotate, inout ve
             }
 
             // The parent moves on its own
-            if (clusterIndex != 0u && !isLinked) {
+            if (clusterIndex != 0u && !isLinked && isInAreaSections(effect, area.parentPosition, isParentShown)) {
                 value = getAreaValue(effect, area.parentPosition, area.parentVariance);
                 if (value < 1.0)
                     area.parentPosition += getAreaMovement(effect, value, area.parentPosition, area.parentVariance);
@@ -217,16 +257,21 @@ void applyAreaEffects(uint list, ObjectInstance object, bool canRotate, inout ve
             area.parentPosition = (area.parentPosition - center) * scale + center;
             area.transform[0]  *= scale;
             area.transform[1]  *= scale;
+            area.hasNewAngle    = true;
+            area.angle          = 0.0;
         } else {
-            mat2 rotation = rotationMatrix(getAreaRotation(effect, value, variance));
+            float angle   = getAreaRotation(effect, value, variance);
+            mat2 rotation = rotationMatrix(angle);
 
             if (isLinked) {
                 position            = rotation * (position - center) + center;
                 area.parentPosition = rotation * (area.parentPosition - center) + center;
             }
 
-            if (!isLinked || canRotate)
+            if (!isLinked || canRotate) {
                 area.transform = rotation * area.transform;
+                area.angle    += angle;
+            }
         }
     }
 
@@ -301,8 +346,10 @@ float applyCustomEnterEffects(
     }
 
     // The game starts counting at one degree
-    if (isRotated)
-        area.transform = rotationMatrix(angle - radians(1.0)) * area.transform;
+    if (isRotated) {
+        area.enterRotation = angle - radians(1.0);
+        area.transform     = rotationMatrix(area.enterRotation) * area.transform;
+    }
 
     return opacity;
 }
@@ -313,6 +360,8 @@ float applyCustomEnterEffects(
 
     'isBlackAtFirst' is about the color before the area triggers change
     it, this is the one that is there when the game decides on that.
+
+    'isEnterTinted' tells if a custom enter effect has changed the color before that.
 */
 vec3 applyAreaTints(
     AreaState area,
@@ -320,9 +369,11 @@ vec3 applyAreaTints(
     vec3 color,
     bool isDetail,
     out bool canHide,
-    out bool isBlackAtFirst
+    out bool isBlackAtFirst,
+    out bool isEnterTinted
 ) {
-    canHide = true;
+    canHide       = true;
+    isEnterTinted = false;
 
     uint skipFlag = isDetail ? AREA_FLAG_IS_BASE_ONLY : AREA_FLAG_IS_DETAIL_ONLY;
     // The color of these never changes, only everything attached to them does
@@ -333,8 +384,7 @@ vec3 applyAreaTints(
         uint last  = first + u_areaLists[area.enterList];
         first += u_areaLists[area.enterList + 1u];
 
-        vec3 tinted   = isBlack ? vec3(0.0) : color;
-        bool isTinted = false;
+        vec3 tinted = isBlack ? vec3(0.0) : color;
 
         for (uint i = first; i < last; i++) {
             AreaEffect effect = u_areaEffects[u_areaLists[i] & AREA_ENTRY_EFFECT_MASK];
@@ -343,12 +393,12 @@ vec3 applyAreaTints(
             if (value >= 1.0)
                 continue;
 
-            isTinted = true;
+            isEnterTinted = true;
             if ((effect.flags & skipFlag) == 0u)
                 tinted = getAreaTint(effect, value, tinted);
         }
 
-        if (isTinted) {
+        if (isEnterTinted) {
             canHide = color == vec3(0.0);
             color   = tinted;
         }
@@ -436,7 +486,7 @@ vec2 getEnterDirection(uint state) {
     case 8u:  return vec2( 1.0,  0.0);
     case 9u:  angle = mix(  45.0,  135.0, above); break;
     case 10u: angle = mix( -45.0, -135.0, above); break;
-    case 11u: angle = float(ENTER_STATE_ANGLE(state)) / 511.0 * 360.0 - 180.0; break;
+    case 11u: angle = CHAOTIC_ENTER_ANGLE(ENTER_STATE_ANGLE(state)); break;
     case 12u: angle = mix(   0.0,  180.0, above); break;
     case 13u: angle = mix( 180.0,  360.0, above); break;
     default:  return vec2(0.0);
@@ -446,10 +496,66 @@ vec2 getEnterDirection(uint state) {
     return vec2(cos(angle), sin(angle));
 }
 
-uint hashInstance(uint value) {
-    value = (value ^ (value >> 16)) * 0x45d9f3bu;
-    value = (value ^ (value >> 16)) * 0x45d9f3bu;
-    return value ^ (value >> 16);
+/*
+    Some of the things that objects keep from one frame to the next have two slots, so that
+    all the sprites of an object can still see how it was when the previous frame was done.
+
+    Returns false if there was nothing in there. 'next' is the slot that can be written to.
+*/
+bool findLatestSlot(uint states[2], uint attempt, out uint latest, out uint next) {
+    bool isUsed[2] = bool[2](SLOT_ATTEMPT(states[0]) == attempt, SLOT_ATTEMPT(states[1]) == attempt);
+
+    latest = isUsed[1] && (!isUsed[0] || SLOT_ORDER(states[1]) == ((SLOT_ORDER(states[0]) + 1u) & 3u)) ? 1u : 0u;
+
+    if (!isUsed[latest]) {
+        next = 0u;
+        return false;
+    }
+
+    next = 1u - latest;
+
+    // Another sprite of the object was faster
+    if (getStateAge(states[latest]) == 0u) {
+        next   = latest;
+        latest = 1u - latest;
+    }
+
+    return isUsed[latest];
+}
+
+/*
+    When a custom enter effect is stopped before it's over, the game puts everything back
+    to where it was except for the rotation. That one stays until another effect changes it
+    or the level restarts.
+*/
+struct EnterRotation {
+    float value;
+    uint order;
+    uint next;
+};
+
+EnterRotation getEnterRotation(uint instanceIndex) {
+    uint states[2] = uint[2](
+        u_objectStates[instanceIndex].enterRotationStates[0],
+        u_objectStates[instanceIndex].enterRotationStates[1]
+    );
+
+    EnterRotation result;
+    uint latest;
+    bool isUsed  = findLatestSlot(states, u_attempt, latest, result.next);
+    result.value = isUsed ? u_objectStates[instanceIndex].enterRotations[latest] : 0.0;
+    result.order = isUsed ? SLOT_ORDER(states[latest]) : 0u;
+    return result;
+}
+
+void setEnterRotation(uint instanceIndex, inout EnterRotation rotation, float value) {
+    if (value == rotation.value)
+        return;
+
+    rotation.value = value;
+    u_objectStates[instanceIndex].enterRotations[rotation.next] = value;
+    u_objectStates[instanceIndex].enterRotationStates[rotation.next] =
+        u_attempt | (((rotation.order + 1u) & 3u) << 8) | (u_frame << 16);
 }
 
 void storeEnterState(uint instanceIndex, uint state, bool isOver) {
@@ -485,28 +591,15 @@ MirrorState getMirrorState(uint instanceIndex) {
         return result;
 
     uint states[2] = uint[2](u_objectStates[instanceIndex].mirrors[0], u_objectStates[instanceIndex].mirrors[1]);
-    bool isUsed[2] = bool[2](MIRROR_ATTEMPT(states[0]) == attempt, MIRROR_ATTEMPT(states[1]) == attempt);
-
-    if (!isUsed[0] && !isUsed[1])
+    uint latest;
+    if (!findLatestSlot(states, attempt, latest, result.next))
         return result;
-
-    uint latest = isUsed[1] && (!isUsed[0] || MIRROR_ORDER(states[1]) == ((MIRROR_ORDER(states[0]) + 1u) & 3u)) ? 1u : 0u;
-
-    // Another sprite of the object was faster
-    if (getStateAge(states[latest]) == 0u) {
-        latest = 1u - latest;
-        if (!isUsed[latest]) {
-            result.next = 1u - latest;
-            return result;
-        }
-    }
 
     vec4 start = u_objectStates[instanceIndex].mirroredStarts[latest];
 
     result.start  = mat2(start.xy, start.zw);
     result.axes   = states[latest] & MIRROR_BOTH_AXES;
-    result.order  = MIRROR_ORDER(states[latest]);
-    result.next   = 1u - latest;
+    result.order  = SLOT_ORDER(states[latest]);
     result.isUsed = true;
     return result;
 }
@@ -554,6 +647,8 @@ bool applyMirrorPortal(
     mat2 transform,
     mat2 areaTransform,
     bool isAreaRotated,
+    float turned,
+    bool isNewAngle,
     inout MirrorState mirror
 ) {
     bool isFinished = (u_mirrorState & MIRROR_STATE_IS_FINISHED) != 0u;
@@ -572,10 +667,28 @@ bool applyMirrorPortal(
     mat2 shown   = areaTransform * current;
 
     vec2 up = shown[1] * getAxisSigns(startAxes ^ mirror.axes).y;
-    float rotation = abs(degrees(atan(up.x, up.y))) + 1e-3;
+    float rotation = degrees(atan(up.x, up.y));
+
+    // The matrix doesn't know about full turns
+    if (!mirror.isUsed) {
+        vec2 startUp = u_objectInstances[instanceIndex].startTransform[1] * getAxisSigns(startAxes).y;
+        uint angle   = OBJECT_FLAGS_START_ANGLE(info.flags);
+
+        if (isNewAngle)
+            turned += mod(rotation - turned + 90.0, 360.0) - 90.0;
+        else if (angle != 0u)
+            turned += (float(angle) - float(START_ANGLE_COUNT / 2 + 1)) * START_ANGLE_STEP;
+        else
+            turned += degrees(atan(startUp.x, startUp.y));
+
+        rotation += round((turned - rotation) / 360.0) * 360.0;
+    }
+
+    rotation = abs(rotation) + 1e-3;
 
     // The game always flips what goes from left to right on the screen
-    uint axis    = abs(rotation - 90.0) < 2e-3 ? MIRROR_Y_AXIS : MIRROR_X_AXIS;
+    bool isLying = abs(rotation - 90.0) < 2e-3 || abs(rotation - 270.0) < 2e-3;
+    uint axis    = isLying ? MIRROR_Y_AXIS : MIRROR_X_AXIS;
     uint newAxes = isFinished ? 0u : isFlipped ? mirror.axes | axis : mirror.axes & ~axis;
 
     // Only whole degrees count
@@ -617,13 +730,22 @@ bool applyMirrorPortal(
 /*
     Objects that aren't turned by a multiple of 90 degrees count as wide
     and as high as their diagonal, unless they are made of multiple parts.
+
+    The direction is only right for as long as nothing but the groups turned the object.
 */
-vec2 getObjectSize(ObjectInfo info, ObjectInstance object, mat2 transform, vec2 scale) {
+vec2 getObjectSize(ObjectInfo info, ObjectInstance object, mat2 outerTransform, mat2 transform, uint direction, vec2 scale) {
+    transform = outerTransform * transform;
+
     mat2 current = transform * object.startTransform;
     vec2 size    = vec2(info.width * length(current[0]), info.height * length(current[1])) * abs(scale);
     vec2 up      = abs(current[1]);
 
-    if (up.x <= up.y * 1e-6) {
+    if (direction != DIRECTION_UNKNOWN && outerTransform == mat2(1.0)) {
+        if (direction == DIRECTION_UPRIGHT)
+            return size;
+        if (direction == DIRECTION_LYING)
+            return size.yx;
+    } else if (up.x <= up.y * 1e-6) {
         // Being turned all the way around is not the same as not being turned
         bool isFullTurn = object.startTransform[1].x == 0.0 && transform[1].x != 0.0 && transform[1].y > 0.0;
         if (!isFullTurn)
@@ -721,7 +843,7 @@ float applyEnterEffect(
             state |= ENTER_STATE_IS_ENTERING;
         if (position.y > u_enterCenterY)
             state |= ENTER_STATE_IS_ABOVE;
-        state |= (hashInstance(instanceIndex * 31u + (u_frame >> 6)) & 0x1ffu) << 6;
+        state |= getChaoticEnterStep(instanceIndex, u_frame) << 6;
     }
 
     // The effect gets picked again if the object comes back from outside of the screen
@@ -774,9 +896,9 @@ vec3 getObjectColor(ObjectInfo info, uint baseChannel, uint detailChannel, uint 
 }
 
 /*
-    Tells if the object was black in the previous frame. The game has already hidden
-    an object like that when an area trigger gives it another color, it only gets to
-    be seen in the frame after that.
+    Tells if the object was black the last time it was on the screen. The game has
+    already hidden an object like that when an area trigger gives it another color,
+    it only gets to be seen in the frame after that.
 */
 bool wasBlack(uint instanceIndex, bool isBlack) {
     uint state = u_objectStates[instanceIndex].color;
@@ -785,7 +907,7 @@ bool wasBlack(uint instanceIndex, bool isBlack) {
     // Another sprite of the object could have been here already
     bool ret = age == 0u
         ? (state & COLOR_STATE_WAS_BLACK) != 0u
-        : age == 1u && (state & COLOR_STATE_IS_BLACK) != 0u;
+        : (state & COLOR_STATE_IS_BLACK) != 0u;
 
     u_objectStates[instanceIndex].color =
         (isBlack ? COLOR_STATE_IS_BLACK : 0u) | (ret ? COLOR_STATE_WAS_BLACK : 0u) | (u_frame << 16);
@@ -793,34 +915,53 @@ bool wasBlack(uint instanceIndex, bool isBlack) {
 }
 
 /*
-    Black objects that are blending are entirely transparent, and the game doesn't touch
-    them anymore as long as they are. A glow with its own color can still be seen though,
-    it's stuck with the opacity it had when that started.
+    Returns the opacity the object has as far as its glow is concerned.
+
+    The game only passes it on when it's not the same as before. So if an object is black
+    at that moment its glow is gone, and it doesn't come back together with the color. On
+    the other hand, objects that disappear because they are black and blending leave their
+    glow behind if it has a color of its own.
+
+    'opacity' has to be the one from before it gets rounded.
 */
-float getGlowOpacity(uint instanceIndex, bool isBlack, bool isBlending, float objectOpacity, float opacity) {
+float getGlowOpacity(
+    uint instanceIndex,
+    bool isBlack,
+    bool isBlackAtFirst,
+    bool isTinted,
+    bool isBlending,
+    bool isFading,
+    bool isSpecial,
+    float opacity
+) {
     uint state = u_objectStates[instanceIndex].glow;
 
-    if (!isBlack) {
-        if (state != 0u)
-            u_objectStates[instanceIndex].glow = 0u;
-        return opacity;
+    // Another sprite of the glow could have been here already
+    if (state < 0x10000u || getStateAge(state) != 0u) {
+        // It has to be black twice in a row
+        bool isHidden = isBlackAtFirst && (isTinted || (state & GLOW_STATE_IS_BLACK) != 0u);
+        bool isAlone  = isHidden && isBlending;
+
+        float shown = (state & GLOW_STATE_IS_ALONE) != 0u ? 0.0 : float(GLOW_STATE_OPACITY(state));
+        uint next   = state & 0xffffu & ~GLOW_STATE_IS_BLACK;
+
+        if (isAlone ? shown != 0.0 : isFading || shown != opacity) {
+            next = 255u - (uint(opacity) & 0xffu);
+            if (isAlone)
+                next |= GLOW_STATE_IS_ALONE;
+            if (isHidden && !isSpecial)
+                next |= GLOW_STATE_IS_OFF;
+        }
+
+        if (isBlack)
+            next |= GLOW_STATE_IS_BLACK;
+
+        if (next != (state & 0xffffu))
+            u_objectStates[instanceIndex].glow = next | (u_frame << 16);
+        state = next;
     }
 
-    if (isBlending && (state & GLOW_STATE_IS_STUCK) != 0u)
-        return float(GLOW_STATE_OPACITY(state));
-
-    // It only disappears in the second frame, another sprite could have been here already in the first one
-    bool wasBlack = (state & GLOW_STATE_IS_BLACK) != 0u && getStateAge(state) != 0u;
-
-    if (isBlending && wasBlack) {
-        if ((state & GLOW_STATE_WAS_TRANSPARENT) != 0u)
-            opacity = 0.0;
-        state = uint(opacity) | GLOW_STATE_IS_STUCK;
-    } else
-        state = objectOpacity < 1.0 ? GLOW_STATE_WAS_TRANSPARENT : 0u;
-
-    u_objectStates[instanceIndex].glow = state | GLOW_STATE_IS_BLACK | (u_frame << 16);
-    return opacity;
+    return (state & GLOW_STATE_IS_OFF) != 0u ? 0.0 : float(GLOW_STATE_OPACITY(state));
 }
 
 bool processEntry(DrawEntry entry, out Result result) {
@@ -850,11 +991,14 @@ bool processEntry(DrawEntry entry, out Result result) {
     float radius    = float(radiusCode) * DRAW_ENTRY_RADIUS_STEP * state.cullScale * u_cullScale;
     bool canCull    = radiusCode != DRAW_ENTRY_NEVER_CULL;
 
-    uint areaList = state.areaClass != 0u ? u_areaLists[AREA_LIST_OF_CLASS(state.areaClass)] : 0u;
+    bool hasAreas = state.areaClass != 0u;
+    uint areaList = hasAreas ? u_areaLists[AREA_LIST_OF_CLASS(state.areaClass)] : 0u;
 
     if (canCull) {
         if (areaList == 0u) {
-            if (!isInActiveSection(position, vec2(0.0)) || (u_canObjectsMove == MOVEMENT_NONE && !isOnScreen(position, vec2(0.0), radius)))
+            if (!isInActiveSection(position, vec2(0.0)))
+                return false;
+            if (u_canObjectsMove == MOVEMENT_NONE && !hasAreas && !isOnScreen(position, vec2(0.0), radius))
                 return false;
         } else {
             float reach = uintBitsToFloat(u_areaLists[areaList + 2u]);
@@ -884,7 +1028,7 @@ bool processEntry(DrawEntry entry, out Result result) {
 
     // Objects finish the enter effect they started with, even after the level changed to another one
     if (
-        canCull && areaList == 0u && u_canObjectsMove == MOVEMENT_LEFTOVER &&
+        canCull && !hasAreas && u_canObjectsMove == MOVEMENT_LEFTOVER &&
         getStateAge(u_objectStates[sprite.instance].enter) > 1u &&
         !isOnScreen(position, vec2(0.0), radius)
     ) {
@@ -900,6 +1044,8 @@ bool processEntry(DrawEntry entry, out Result result) {
     //// APPLY AREA EFFECTS ////
     AreaState area;
     area.transform      = mat2(1.0);
+    area.angle          = 0.0;
+    area.hasNewAngle    = false;
     area.scale          = vec2(1.0);
     area.opacity        = 1.0;
     area.list           = areaList;
@@ -910,23 +1056,30 @@ bool processEntry(DrawEntry entry, out Result result) {
     area.isParentActive = true;
     area.enterList      = 0u;
     area.hasCustomEnter = false;
+    area.enterRotation  = 0.0;
     area.enterPosition  = position;
 
     MirrorState mirror = getMirrorState(sprite.instance);
     bool isAreaRotated = false;
 
+    EnterRotation enterRotation = EnterRotation(0.0, 0u, 0u);
+    if (u_canObjectsMove != MOVEMENT_NONE)
+        enterRotation = getEnterRotation(sprite.instance);
+
     if (areaList != 0u) {
-        applyAreaEffects(areaList, object, (info.flags & OBJECT_FLAG_CANT_ROTATE) == 0u, position, area);
+        applyAreaEffects(areaList, sprite.instance, object, (info.flags & OBJECT_FLAG_CANT_ROTATE) == 0u, position, area);
 
         // This happens to objects outside of the screen as well
         isAreaRotated = area.transform[0].y != 0.0;
-        if (isAreaRotated)
+        if (isAreaRotated) {
             forgetMirroredRotation(sprite.instance, mirror);
+            setEnterRotation(sprite.instance, enterRotation, 0.0);
+        }
 
         radius *= max(abs(area.scale.x), abs(area.scale.y)) *
                   length(vec2(length(area.transform[0]), length(area.transform[1])));
 
-        if (canCull && (!isInActiveSection(position, vec2(0.0)) || (u_canObjectsMove == MOVEMENT_NONE && !isOnScreen(position, vec2(0.0), radius))))
+        if (canCull && !isInActiveSection(position, vec2(0.0)))
             return false;
     }
 
@@ -936,7 +1089,13 @@ bool processEntry(DrawEntry entry, out Result result) {
 
     object.startTransform = mirror.start;
 
-    vec2 objectSize = getObjectSize(info, object, area.transform * transform, baseScale);
+    mat2 previousTransform = area.transform;
+    if (enterRotation.value != 0.0)
+        previousTransform = rotationMatrix(enterRotation.value) * previousTransform;
+
+    // Mirror portals set the rotation as well
+    uint direction  = mirror.isUsed ? DIRECTION_UNKNOWN : getDirection(state, OBJECT_FLAGS_START_ANGLE(info.flags));
+    vec2 objectSize = getObjectSize(info, object, previousTransform, transform, direction, baseScale);
 
     float storedMargin = u_objectStates[sprite.instance].fadeMargin;
     float fadeMargin   = getFadeMargin(info, objectSize.x, storedMargin);
@@ -945,6 +1104,14 @@ bool processEntry(DrawEntry entry, out Result result) {
         if (fadeMargin != storedMargin)
             u_objectStates[sprite.instance].fadeMargin = fadeMargin;
         return false;
+    }
+
+    // Effects that haven't started yet are going to need this too
+    if (hasAreas) {
+        markAsShown(sprite.instance);
+
+        if (canCull && u_canObjectsMove == MOVEMENT_NONE && !isOnScreen(position, vec2(0.0), radius))
+            return false;
     }
 
     //// FIND THE CURRENT IMAGE ////
@@ -974,12 +1141,14 @@ bool processEntry(DrawEntry entry, out Result result) {
 
     if (area.hasCustomEnter) {
         forgetMirroredRotation(sprite.instance, mirror);
+        setEnterRotation(sprite.instance, enterRotation, area.enterRotation);
         object.startTransform = mirror.start;
-    }
+    } else
+        area.transform = previousTransform;
 
     // The rotation of an enter effect counts as well
     if (area.enterList != 0u)
-        fadeMargin = getFadeMargin(info, getObjectSize(info, object, area.transform * transform, baseScale).x, fadeMargin);
+        fadeMargin = getFadeMargin(info, getObjectSize(info, object, area.transform, transform, direction, baseScale).x, fadeMargin);
 
     if (fadeMargin != storedMargin)
         u_objectStates[sprite.instance].fadeMargin = fadeMargin;
@@ -1011,8 +1180,16 @@ bool processEntry(DrawEntry entry, out Result result) {
     if (u_flipProgress > 0.0 && u_flipProgress < 1.0)
         position.x += (u_flipWidth - 2.0 * (position.x - u_flipCameraX)) * u_flipProgress;
 
-    if (applyMirrorPortal(sprite.instance, info, transform, area.transform, isAreaRotated, mirror))
+    bool isNewAngle = area.hasNewAngle || hasNewAngle(state);
+    float turned    = -degrees(area.angle + enterRotation.value);
+
+    if (!area.hasNewAngle && (info.flags & OBJECT_FLAG_CANT_ROTATE) == 0u)
+        turned += state.rotation;
+
+    if (applyMirrorPortal(sprite.instance, info, transform, area.transform, isAreaRotated, turned, isNewAngle, mirror)) {
         area.transform = mat2(1.0);
+        setEnterRotation(sprite.instance, enterRotation, 0.0);
+    }
 
     object.startTransform = mirror.start;
 
@@ -1023,7 +1200,7 @@ bool processEntry(DrawEntry entry, out Result result) {
     uint colorSource   = SPRITE_FLAGS_COLOR(sprite.flags);
     uint opacitySource = SPRITE_FLAGS_OPACITY(sprite.flags);
 
-    float objectOpacity = 0.0;
+    float exactOpacity = 0.0;
 
     // The game rounds the opacity down every step of the way
     if (opacitySource == SPRITE_OPACITY_STATIC)
@@ -1034,22 +1211,24 @@ bool processEntry(DrawEntry entry, out Result result) {
         opacity  = floor(opacity * info.objectOpacity);
         opacity *= getChannelOpacity(isDetail ? detailChannel : baseChannel) * state.opacity;
 
+        exactOpacity = opacity;
+
         // This is the only step that doesn't get rounded, but not for every object
         if (opacitySource != SPRITE_OPACITY_CHILD || (info.flags & OBJECT_FLAG_ALWAYS_ANIMATES) != 0u)
             opacity = floor(opacity);
 
-        objectOpacity = opacity;
-
         if (opacitySource == SPRITE_OPACITY_CHILD)
             opacity = floor(opacity * info.childOpacity);
-        else if (opacitySource == SPRITE_OPACITY_GLOW)
-            opacity = floor(opacity * info.glowOpacity);
     }
 
-    bool isSpecialGlow = opacitySource == SPRITE_OPACITY_GLOW && (info.flags & OBJECT_FLAG_SPECIAL_GLOW_COLOR) != 0u;
+    bool isGlow        = opacitySource == SPRITE_OPACITY_GLOW;
+    bool isSpecialGlow = isGlow && (info.flags & OBJECT_FLAG_SPECIAL_GLOW_COLOR) != 0u;
 
-    // These could still have the opacity from before
-    if (opacity <= 0.0 && !isSpecialGlow)
+    // The game keeps track of the color of these, even if they are entirely transparent
+    bool hasColorState = state.areaClass != 0u && isBaseBlending && (info.flags & OBJECT_FLAG_IS_BLACK) == 0u;
+
+    // And the glow could still have the opacity from before
+    if (opacity <= 0.0 && !isGlow && !hasColorState)
         return false;
 
     //// CALCULATE COLOR ////
@@ -1057,21 +1236,31 @@ bool processEntry(DrawEntry entry, out Result result) {
 
     if (colorSource != SPRITE_COLOR_STATIC || opacitySource != SPRITE_OPACITY_STATIC) {
         bool isDetail = colorSource == SPRITE_COLOR_DETAIL;
-        bool canHide, isBlackAtFirst;
+        bool canHide, isBlackAtFirst, isEnterTinted;
 
         vec3 objectColor = applyAreaTints(
-            area, info, getObjectColor(info, baseChannel, detailChannel, state.pulseIndex, isDetail), isDetail, canHide, isBlackAtFirst
+            area, info, getObjectColor(info, baseChannel, detailChannel, state.pulseIndex, isDetail),
+            isDetail, canHide, isBlackAtFirst, isEnterTinted
         );
 
-        bool isBlack  = !isDetail && objectColor == vec3(0.0);
-        bool isHidden = isBlack && canHide;
+        bool isBlack = !isDetail && objectColor == vec3(0.0);
+        // The ones that don't have any other color are not included in that
+        bool canBeBlack = (info.flags & OBJECT_FLAG_IS_BLACK) == 0u;
 
-        if (isSpecialGlow)
-            opacity = getGlowOpacity(sprite.instance, isHidden, isBaseBlending, objectOpacity, opacity);
-        else if (!isDetail && (isBaseBlending || colorSource == SPRITE_COLOR_GLOW) && opacitySource != SPRITE_OPACITY_STATIC) {
-            // Black objects lose their glow, and disappear entirely when they are blending
-            if (state.areaClass != 0u && (info.flags & OBJECT_FLAG_IS_BLACK) == 0u)
-                isHidden = (wasBlack(sprite.instance, isBlack) && isBlackAtFirst) || isHidden;
+        if (isGlow) {
+            opacity = getGlowOpacity(
+                sprite.instance, isBlack && canBeBlack, isBlackAtFirst && canBeBlack, isEnterTinted,
+                isBaseBlending, area.opacity != 1.0, isSpecialGlow, exactOpacity
+            );
+            opacity = floor(opacity * info.glowOpacity);
+        } else if (!isDetail && isBaseBlending && opacitySource != SPRITE_OPACITY_STATIC) {
+            // Black objects disappear entirely when they are blending
+            bool isHidden = isBlack && canHide;
+
+            if (hasColorState) {
+                bool isBlackAgain = wasBlack(sprite.instance, isBlack) || isEnterTinted;
+                isHidden = (isBlackAtFirst && isBlackAgain) || isHidden;
+            }
 
             if (isHidden)
                 return false;
@@ -1089,6 +1278,10 @@ bool processEntry(DrawEntry entry, out Result result) {
         ) {
             color = objectColor;
         }
+
+        // Nothing would be added to what is behind it
+        if (isGlow && color == vec3(0.0))
+            return false;
     }
 
     opacity = min(opacity, 255.0);

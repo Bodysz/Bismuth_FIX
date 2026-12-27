@@ -18,8 +18,8 @@ public:
     // Without the backdrop, everything that is the same is completely black
     inline void toggleBackdrop() { hasBackdrop = !hasBackdrop; }
 
-    // Writes the report, a new one is made the next time
-    inline void finish() { report.reset(); }
+    // Has to be called whenever the mode is turned on or off
+    void setActive(bool active);
 
 private:
     struct Framebuffer {
@@ -32,7 +32,11 @@ private:
     static void destroyFramebuffer(Framebuffer& framebuffer);
 
     void drawScene(const Framebuffer& framebuffer);
-    void updateReport();
+
+    std::vector<u8> readFrame(const Framebuffer& framebuffer) const;
+
+    // Tells if the scene that has just been drawn has to be written down
+    bool isReportDue();
 
     void prepare(u32 width, u32 height);
 

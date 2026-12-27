@@ -275,6 +275,12 @@ void Renderer::addObjects(LoadingTimes& times) {
 
     times.add("objects");
 
+    if (areaEffects.hasClusters()) {
+        spriteStore.forEachInstance([&](GameObject* object, u32 instance) {
+            areaEffects.setInstance(object, instance);
+        });
+    }
+
     groupManager.finish();
     areaEffects.finish(areaTargets);
 
@@ -477,7 +483,8 @@ void Renderer::reset() {
     hadGrowingObjects = false;
 
     // This makes all the enter effects start over
-    frame += 2;
+    frame  += 2;
+    attempt = attempt % (ATTEMPT_LIMIT - 1) + 1;
 
     if (gameTimer == 0.0)
         return;
@@ -661,6 +668,7 @@ void Renderer::updateGameState() {
 
     gameState.u_whitePortals = whitePortals;
     gameState.u_mirrorState  = mirrorState;
+    gameState.u_attempt      = attempt;
 
     // Even the objects that can't be seen are put back at the end
     bool isMirroring = (gameState.u_flipProgress > 0.0f && gameState.u_flipProgress < 1.0f) ||
@@ -871,10 +879,9 @@ void Renderer::setDifferenceModeEnabled(bool enabled) {
         return;
 
     differenceModeEnabled = enabled;
-    if (!enabled) {
-        differenceMode.finish();
+    differenceMode.setActive(enabled);
+    if (!enabled)
         setEnabled(true);
-    }
 }
 
 void Renderer::toggleDebugText() {

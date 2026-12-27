@@ -165,6 +165,53 @@ static void markAsTurned(glm::dmat2& transform) {
         transform[1].x = 1e-12;
 }
 
+static float getStartAngle(u32 index) {
+    return ((float)index - START_ANGLE_COUNT / 2) * START_ANGLE_STEP;
+}
+
+u32 getStartAngleIndex(float angle) {
+    for (u32 i = 0; i < START_ANGLE_COUNT; i++) {
+        if (getStartAngle(i) == angle)
+            return i + 1;
+    }
+    return 0;
+}
+
+GroupTransformState::GroupTransformState() {
+    for (u32 i = 0; i < angles.size(); i++)
+        angles[i] = getStartAngle(i);
+}
+
+void GroupTransformState::addAngle(float angle) {
+    for (auto& current : angles)
+        current += angle;
+    rotation += angle;
+}
+
+void GroupTransformState::forgetAngles() {
+    angles.fill(std::numeric_limits<float>::quiet_NaN());
+    rotation = 0.0f;
+}
+
+static u32 getDirectionOfAngle(float angle) {
+    angle = std::abs(angle);
+
+    if (std::isnan(angle))
+        return DIRECTION_UNKNOWN;
+    if (angle == 0.0f || angle == 180.0f)
+        return DIRECTION_UPRIGHT;
+    if (angle == 90.0f || angle == 270.0f)
+        return DIRECTION_LYING;
+    return DIRECTION_SLANTED;
+}
+
+u32 GroupTransformState::getDirections() const {
+    u32 directions = 0;
+    for (u32 i = 0; i < angles.size(); i++)
+        directions |= getDirectionOfAngle(angles[i]) << ((i + 1) * DIRECTION_BITS);
+    return directions;
+}
+
 void GroupManager::rotateGroup(GroupID groupId, double angle) {
     if (angle == 0.0)
         return;
@@ -174,6 +221,7 @@ void GroupManager::rotateGroup(GroupID groupId, double angle) {
     for (auto index : getCombinationsOfGroup(groupId)) {
         auto& state = transformStates[index];
         state.localTransform = rotation * state.localTransform;
+        state.addAngle(angle);
         markChanged(index, CHANGE_TRANSFORM);
     }
 }
@@ -211,6 +259,7 @@ void GroupManager::transformGroupAround(
         state.scaleTransform = linear * state.scaleTransform;
         markAsTurned(state.localTransform);
         markAsTurned(state.scaleTransform);
+        state.forgetAngles();
         markChanged(index, CHANGE_TRANSFORM);
     }
 }
@@ -233,6 +282,7 @@ void GroupManager::moveGroupAround(
         // The game doesn't check if the object is allowed to rotate here
         state.localTransform = rotation * state.localTransform;
         state.scaleTransform = rotation * state.scaleTransform;
+        state.addAngle(objectAngle);
         markChanged(index, CHANGE_TRANSFORM);
     }
 }
@@ -348,6 +398,8 @@ void GroupManager::uploadChanges(const glm::dvec2& focus) {
         dst.offsetRest  = glm::vec2(offset - glm::dvec2(glm::vec2(offset)));
         dst.objectScale = glm::vec2(src.objectScale);
         dst.cullScale   = transformScale * objectScale;
+        dst.directions  = src.getDirections();
+        dst.rotation    = src.rotation;
     }
 
     auto upload = [&](u32 start, u32 end) {

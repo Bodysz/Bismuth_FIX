@@ -104,6 +104,9 @@ public:
 
     inline float getGameTimer() const { return gameTimer; }
 
+    // What 'u_frame' is going to be the next time something gets drawn
+    inline u32 getNextFrame() const { return frame + (isNewFrame ? 1 : 0); }
+
     //// DEBUGGING ////
 
     inline bool isDebugToolsEnabled() const { return debugToolsEnabled; }
@@ -210,6 +213,8 @@ private:
     // Whether there has been an enter effect that moves or scales up objects in this attempt
     bool hadMovingObjects  = false;
     bool hadGrowingObjects = false;
+
+    u32 attempt = 1;
 
     // Same as 'u_mirrorState' in the shader
     u32 mirrorState   = 0;

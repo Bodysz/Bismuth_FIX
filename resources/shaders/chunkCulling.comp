@@ -68,7 +68,7 @@ bool isPartVisible(ChunkPart part) {
     float radius = float(radiusCode) * DRAW_ENTRY_RADIUS_STEP * state.cullScale * u_cullScale;
 
     return isInActiveSection(position, extent) &&
-           (u_canObjectsMove != MOVEMENT_NONE || isOnScreen(position, extent, radius));
+           (u_canObjectsMove != MOVEMENT_NONE || state.areaClass != 0u || isOnScreen(position, extent, radius));
 }
 
 void main() {

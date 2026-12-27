@@ -6,6 +6,7 @@
 #include <bit>
 #include <bitset>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include "ArrivalOrder.hpp"
 #include "BatchNodeTable.hpp"
@@ -106,11 +107,24 @@ public:
     inline u32 getObjectCount() const { return instanceCount; }
     inline u32 getLiveObjectCount() const { return liveObjectCount; }
 
-    // Makes the two functions below work, the game has to keep all the objects for this
+    // Goes through every object the shader has a number for, only works before the sprites are sorted
+    template <typename Function>
+    void forEachInstance(Function function) const {
+        u32 instance = 0;
+        for (usize i = 0; i < gameObjects.size(); i++) {
+            if (!objects[i].isLive)
+                function(gameObjects[i], instance++);
+        }
+    }
+
+    // Makes the functions below work, the game has to keep all the objects for this
     inline void keepSources() { hasSources = true; }
 
     // Returns null if the sprite is not drawn by the GPU
     const Source* getSource(cocos2d::CCSprite* sprite) const;
+
+    // The number the shader knows an object by
+    std::optional<u32> getInstance(GameObject* object) const;
 
     // Waits for the GPU to find out what it has drawn, from the back to the front
     std::vector<DrawnSprite> readDrawnSprites();
@@ -316,6 +330,7 @@ private:
     // These are only for debugging
     std::vector<Source> sources;
     std::unordered_map<cocos2d::CCSprite*, u32> sourceIndices;
+    std::unordered_map<GameObject*, u32> instanceIndices;
     bool hasSources = false;
 
     std::vector<ObjectInstance> instances;

@@ -1,5 +1,6 @@
 #include "ArrivalOrder.hpp"
 
+#include <Geode/binding/CameraTriggerGameObject.hpp>
 #include <Geode/binding/StartPosObject.hpp>
 
 using namespace geode::prelude;
@@ -24,6 +25,73 @@ static u32 getLastNumber() {
 ArrivalOrder::ArrivalOrder(PlayLayer* layer) {
     float x = layer->m_startPosObject ? layer->m_startPosObject->getPositionX() : 0.0f;
     startPosition = x + CCDirector::get()->getWinSize().width * 0.5f + PLAYER_OFFSET;
+
+    findToggles(layer);
+}
+
+void ArrivalOrder::findToggles(PlayLayer* layer) {
+    std::vector<EffectGameObject*> triggers;
+
+    for (auto object : CCArrayExt<GameObject*, false>(layer->m_objects)) {
+        if (object->m_objectID != TOGGLE_TRIGGER_ID && object->m_objectID != STATIC_CAMERA_TRIGGER_ID)
+            continue;
+
+        // Nobody knows when these are going to be used
+        auto trigger = static_cast<EffectGameObject*>(object);
+        if (!trigger->m_isTouchTriggered && !trigger->m_isSpawnTriggered)
+            triggers.push_back(trigger);
+    }
+
+    std::stable_sort(triggers.begin(), triggers.end(), [](EffectGameObject* a, EffectGameObject* b) {
+        return a->getPositionX() < b->getPositionX();
+    });
+
+    float halfWidth = CCDirector::get()->getWinSize().width * 0.5f;
+    float screenRight = startPosition;
+    GameObject* cameraTarget = nullptr;
+
+    for (auto trigger : triggers) {
+        if (trigger->m_objectID == TOGGLE_TRIGGER_ID) {
+            float center = cameraTarget ? cameraTarget->getPositionX() : trigger->getPositionX() + PLAYER_OFFSET;
+            screenRight = std::max(screenRight, center + halfWidth);
+            toggles[trigger->m_targetGroupID].push_back({ screenRight, trigger->m_activateGroup });
+        } else if (static_cast<CameraTriggerGameObject*>(trigger)->m_exitStatic) {
+            cameraTarget = nullptr;
+        } else if (trigger->m_moveTargetMode != MoveTargetType::YOnly) {
+            cameraTarget = layer->tryGetMainObject(trigger->m_centerGroupID);
+        }
+    }
+}
+
+float ArrivalOrder::waitForGroups(GameObject* object, float position) const {
+    if (toggles.empty() || !object->m_groups)
+        return position;
+
+    float shownAt = position;
+
+    for (i32 i = 0; i < object->m_groupCount; i++) {
+        auto it = toggles.find((*object->m_groups)[i]);
+        if (it == toggles.end())
+            continue;
+
+        const auto& list = it->second;
+        auto next = std::upper_bound(list.begin(), list.end(), shownAt, [](float x, const Toggle& toggle) {
+            return x < toggle.position;
+        });
+
+        if (next == list.begin() || std::prev(next)->isOn)
+            continue;
+
+        next = std::find_if(next, list.end(), [](const Toggle& toggle) { return toggle.isOn; });
+        if (next == list.end())
+            return position;
+
+        // The other groups could be off by then
+        shownAt = next->position;
+        i = -1;
+    }
+
+    return shownAt;
 }
 
 ArrivalOrder::Entrance ArrivalOrder::getEntrance(GameObject* object) const {
@@ -32,9 +100,11 @@ ArrivalOrder::Entrance ArrivalOrder::getEntrance(GameObject* object) const {
     // Really wide objects have to wait until the game looks at their section
     float sectionLeft = (object->m_outerSectionIndex - 2) * COLUMN_WIDTH;
 
+    float position = waitForGroups(object, std::max({ left, sectionLeft, startPosition }));
+
     return {
         // Most objects are on a grid, this keeps them away from the edge of a step
-        .position = (i32)std::floor(std::max({ left, sectionLeft, startPosition }) + 0.25f),
+        .position = (i32)std::floor(position + 0.25f),
         .section  = ((u32)object->m_outerSectionIndex << 16) | ((u32)object->m_middleSectionIndex & 0xffff),
         .index    = 0
     };

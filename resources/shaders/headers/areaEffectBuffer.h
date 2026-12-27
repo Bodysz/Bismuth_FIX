@@ -50,6 +50,7 @@
 #define AREA_FLAG_HSV_VAL_ADD     (1u << 10)
 #define AREA_FLAG_IS_BASE_ONLY    (1u << 11)
 #define AREA_FLAG_IS_DETAIL_ONLY  (1u << 12)
+#define AREA_FLAG_HAS_SECTIONS    (1u << 13)
 
 struct AreaEffect {
     vec2 center;
@@ -79,6 +80,9 @@ struct AreaEffect {
         Tint (HSV):            hue, saturation, brightness
     */
     vec4 values;
+
+    // The first and the last section that are close enough to the center
+    vec4 sections;
 };
 
 /*
@@ -91,8 +95,13 @@ struct AreaCluster {
     uint parentCombination;
     uint centerCombination;
     uint parentVariance;
-    uint _unused;
+    // Index of the parent as an object, or one of the values below if the game draws it
+    uint parentInstance;
 };
+
+// Whether the parent was on the screen in the previous frame
+#define AREA_PARENT_NOT_SHOWN 0xfffffffeu
+#define AREA_PARENT_SHOWN     0xffffffffu
 
 /*
     The lists tell which effects have to be applied to an object. The
@@ -131,6 +140,20 @@ uint getVarianceStart(uint variance) {
 
 float getVariance(uint variance, uint offset) {
     return u_varianceValues[variance + offset];
+}
+
+/*
+    The game only goes through the objects that are in the sections around the center,
+    and through the ones that are on the screen already. The offset of the effect doesn't
+    move these sections, it only changes how many of them there are.
+*/
+bool isInAreaSections(AreaEffect effect, vec2 position, bool wasShown) {
+    if (wasShown || (effect.flags & AREA_FLAG_HAS_SECTIONS) == 0u)
+        return true;
+
+    vec2 section = max(floor(position * u_sectionFactor), vec2(0.0));
+    return all(greaterThanEqual(section, effect.sections.xy)) &&
+           all(lessThanEqual(section, effect.sections.zw));
 }
 
 /*

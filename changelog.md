@@ -1,3 +1,16 @@
+## 1.2.5-alpha
+- Fixed area triggers with a negative offset moving objects the game doesn't move
+- Fixed rotated objects showing up slightly too late or too early at the edges of the screen
+- Fixed groups that turn slowly far into a level being slightly out of place
+- Fixed mirror portals not always putting back the rotation of objects that have been turned by more than half a turn
+
+## 1.2.4-alpha
+- Fixed objects near the right edge of the screen being slightly out of place while the camera zooms
+- Fixed the glow of objects that were black when they came onto the screen
+- Fixed layering issues between objects that are turned on while they're already on the screen
+- Fixed the rotation of objects after a custom enter effect has been stopped
+- Fixed blending objects showing up one frame too early after an area tint
+
 ## 1.2.3-alpha
 - Fixed the detail part of some blocks showing up behind the blocks next to them
 - Fixed groups with triggers in them ending up in the wrong place after a silent move trigger

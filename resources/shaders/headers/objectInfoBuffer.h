@@ -25,6 +25,13 @@
 #define OBJECT_FLAG_STARTS_FLIPPED_X      (1u << 19)
 #define OBJECT_FLAG_STARTS_FLIPPED_Y      (1u << 20)
 
+// Tells from which one of the angles below an object starts, 0 if it's none of them
+#define OBJECT_FLAGS_START_ANGLE_SHIFT 21
+#define OBJECT_FLAGS_START_ANGLE(F)    (((F) >> OBJECT_FLAGS_START_ANGLE_SHIFT) & 15u)
+// From -315 to 315 degrees
+#define START_ANGLE_COUNT 15
+#define START_ANGLE_STEP  45.0f
+
 // Objects that share their color with the back of a portal have the number of that color in here
 #define OBJECT_FLAGS_PORTAL_COLOR_SHIFT 27
 #define OBJECT_FLAGS_PORTAL_COLOR(F)    ((F) >> OBJECT_FLAGS_PORTAL_COLOR_SHIFT)
@@ -97,9 +104,31 @@ struct ObjectState {
         once, can still see how it was before this frame.
     */
     vec4 mirroredStarts[2];
-    // The attempt those belong to, the axes that are flipped and which one is the latest
+    // The attempt those belong to, the axes that are flipped and which slot is the latest
     uint mirrors[2];
-    // Opacity of a glow that has outlived its object
+    // The opacity that the glow got from its object the last time it has changed
     uint glow;
-    uint unused;
+    // If the object was close enough to the screen to be shown, only for objects with area effects
+    uint visibility;
+    // The rotation left behind by a custom enter effect, with the same two slots as above
+    float enterRotations[2];
+    uint enterRotationStates[2];
 };
+
+// Objects this close to the edge of the screen are still entering or leaving
+#define ENTER_EDGE 70.0
+
+// This effect lets every object come from another direction
+#define ENTER_CHAOTIC           11
+#define CHAOTIC_ENTER_LAST_STEP 511u
+#define CHAOTIC_ENTER_ANGLE(S)  (float(S) / float(CHAOTIC_ENTER_LAST_STEP) * 360.0 - 180.0)
+
+#ifdef __cplusplus
+inline
+#endif
+uint getChaoticEnterStep(uint instance, uint frame) {
+    uint value = instance * 31u + (frame >> 6);
+    value = (value ^ (value >> 16)) * 0x45d9f3bu;
+    value = (value ^ (value >> 16)) * 0x45d9f3bu;
+    return (value ^ (value >> 16)) & CHAOTIC_ENTER_LAST_STEP;
+}

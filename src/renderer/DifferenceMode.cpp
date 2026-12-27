@@ -3,6 +3,7 @@
 using namespace geode::prelude;
 
 DifferenceMode::~DifferenceMode() {
+    setActive(false);
     destroyFramebuffers();
 }
 
@@ -32,10 +33,20 @@ void DifferenceMode::drawSceneHook() {
 
     renderer.setEnabled(false);
     drawScene(vanillaFrame);
+
+    // The game doesn't always draw the same thing twice either, that's not our fault
+    std::vector<u8> firstFrame;
+    bool isDue = isReportDue();
+    if (isDue) {
+        firstFrame = readFrame(vanillaFrame);
+        drawScene(vanillaFrame);
+    }
+
     renderer.setEnabled(true);
     drawScene(bismuthFrame);
 
-    updateReport();
+    if (isDue)
+        report->add(firstFrame, readFrame(vanillaFrame), readFrame(bismuthFrame), width, height);
 
     glBindFramebuffer(GL_FRAMEBUFFER, screenFramebuffer);
 
@@ -67,23 +78,20 @@ void DifferenceMode::drawSceneHook() {
     CCDirector::get()->getOpenGLView()->swapBuffers();
 }
 
-void DifferenceMode::updateReport() {
+bool DifferenceMode::isReportDue() {
     if (!report)
         report.emplace(renderer);
 
     // Nothing changes while the game is paused
-    if (renderer.getPlayLayer()->m_isPaused || !report->isDue())
-        return;
+    return !renderer.getPlayLayer()->m_isPaused && report->isDue();
+}
 
-    auto readFrame = [&](const Framebuffer& framebuffer) {
-        std::vector<u8> pixels((usize)width * height * 4);
-        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-        return pixels;
-    };
-
-    report->add(readFrame(vanillaFrame), readFrame(bismuthFrame), width, height);
+std::vector<u8> DifferenceMode::readFrame(const Framebuffer& framebuffer) const {
+    std::vector<u8> pixels((usize)width * height * 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer.id);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    return pixels;
 }
 
 DifferenceMode::Framebuffer DifferenceMode::createFramebuffer(u32 width, u32 height) {
@@ -141,6 +149,52 @@ static DifferenceMode* getActiveMode() {
     auto renderer = Renderer::get();
     return renderer ? renderer->getDifferenceMode() : nullptr;
 }
+
+static Hook* enterEffectHook = nullptr;
+
+void DifferenceMode::setActive(bool active) {
+    // Writes the report, a new one is made the next time
+    if (!active)
+        report.reset();
+
+    if (!enterEffectHook || enterEffectHook->isEnabled() == active)
+        return;
+
+    auto result = active ? enterEffectHook->enable() : enterEffectHook->disable();
+    if (!result)
+        log::warn("Couldn't change the hook for the enter effects: {}", result.unwrapErr());
+}
+
+#include <Geode/modify/PlayLayer.hpp>
+class $modify(DifferenceModePlayLayer, PlayLayer) {
+    static void onModify(auto& self) {
+        // The game calls this for every object on the screen, so it's only there when it's needed
+        if (auto result = self.getHook("PlayLayer::applyEnterEffect")) {
+            enterEffectHook = result.unwrap();
+            enterEffectHook->setAutoEnable(false);
+        }
+    }
+
+    // One of the enter effects moves objects in a random direction, both of us have to take the same one
+    void applyEnterEffect(GameObject* object, int enterType, bool isRight) {
+        auto renderer = Renderer::get(this);
+        auto& current = isRight ? object->m_enterType : object->m_exitType;
+
+        if (renderer && enterType == -ENTER_CHAOTIC && current == -1 && !object->m_ignoreEnter) {
+            float distance = isRight
+                ? m_gameState.m_cameraLastPosition.x + m_cameraWidth - m_enterEffectPosition.x
+                : m_enterEffectPosition.x - m_gameState.m_cameraLastPosition.x;
+
+            auto instance = renderer->getSpriteStore().getInstance(object);
+            if (instance && distance < ENTER_EDGE) {
+                current = enterType;
+                object->m_unk3D8 = CHAOTIC_ENTER_ANGLE(getChaoticEnterStep(*instance, renderer->getNextFrame()));
+            }
+        }
+
+        PlayLayer::applyEnterEffect(object, enterType, isRight);
+    }
+};
 
 #include <Geode/modify/CCDirector.hpp>
 class $modify(DifferenceModeCCDirector, CCDirector) {

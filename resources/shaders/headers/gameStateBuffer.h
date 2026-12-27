@@ -12,6 +12,8 @@
 // The animation is over, every object on the screen gets its first rotation back
 #define MIRROR_STATE_IS_FINISHED  0x200u
 
+#define ATTEMPT_LIMIT 64
+
 #define MOVEMENT_NONE     0
 #define MOVEMENT_ANY      1
 // Only the objects that are still busy with an enter effect
@@ -68,6 +70,9 @@ UNIFORM_BUFFER(GAME_STATE_BUFFER_BINDING) GameStateBuffer {
 
     // What mirror portals do to the objects, 0 if there hasn't been one in this attempt
     uint  u_mirrorState;
+
+    // Counts from 1 to ATTEMPT_LIMIT - 1 and then starts over
+    uint  u_attempt;
 
     // Active effect per channel, entering in the low 16 bits and leaving in the high 16 bits
     uvec4 u_enterEffects[ENTER_CHANNEL_LIMIT / 4];

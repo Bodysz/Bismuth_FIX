@@ -52,6 +52,7 @@ private:
 
     // Leaves groups to the game that lose too much of their precision while turning or scaling
     void addDriftingGroup(EffectGameObject* trigger);
+    float getGroupRadius(int id, cocos2d::CCPoint center);
     void findDriftingGroups();
 
     // Whether the GPU can show all the images of an animated object
@@ -83,4 +84,11 @@ private:
     std::set<int> unsupportedTargets;
     std::set<int> positionTargets;
     std::vector<std::pair<float, int>> driftingGroups;
+
+    struct GroupShape {
+        glm::dvec2 middle;
+        // The average of the squared distance to the middle
+        double spread;
+    };
+    std::unordered_map<int, GroupShape> groupShapes;
 };

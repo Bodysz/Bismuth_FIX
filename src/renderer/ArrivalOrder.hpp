@@ -34,6 +34,20 @@ private:
         u32 index;
     };
 
+    // Turns a group on or off once the right side of the screen has reached the position
+    struct Toggle {
+        float position;
+        bool isOn;
+    };
+
+    void findToggles(PlayLayer* layer);
+
+    /*
+        Objects of a group that's turned on later than that enter all at once.
+        The position is the one they would have entered at.
+    */
+    float waitForGroups(GameObject* object, float position) const;
+
     Entrance getEntrance(GameObject* object) const;
 
     static u32 getColumn(float x);
@@ -41,6 +55,8 @@ private:
 private:
     float startPosition;
     u32 start = 0;
+
+    std::unordered_map<i32, std::vector<Toggle>> toggles;
 
     // How many numbers have been given out by the time the screen reaches a column
     std::vector<u32> columnCounts;

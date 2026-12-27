@@ -33,6 +33,11 @@ public:
     */
     void trackObject(GameObject* object);
 
+    // Tells which index an object has on the GPU, has to be called for all the ones that have one
+    void setInstance(GameObject* object, u32 instance);
+
+    inline bool hasClusters() const { return !clusterIndices.empty(); }
+
     // Has to be called after the group manager has got all of its objects
     void finish(const AreaTargets& targets);
 
@@ -88,6 +93,9 @@ private:
 
     glm::vec2 getCenter(EnterEffectInstance* instance, GJAreaActionType type) const;
 
+    // Finds out how far away from the center the game looks for objects
+    void limitSections(AreaEffect& effect, EnterEffectInstance* instance, const glm::vec2& center) const;
+
     void setCurve(AreaEffect& effect, EnterEffectObject* object);
 
     float getReach(const AreaEffect& effect);
@@ -108,6 +116,9 @@ private:
     std::unordered_map<GameObject*, u32> clusterIndices;
     UPtr<Buffer> clusterBuffer = nullptr;
 
+    // Parents that are drawn by the game, together with the index of their cluster
+    std::vector<std::pair<GameObject*, u32>> liveParents;
+
     // Every list that has to be changed when a target is affected
     std::map<AreaTargets::Target, ListIndices> targetLists;
     std::unordered_map<GroupID, ListIndices> groupLists;
@@ -121,6 +132,9 @@ private:
     // The game only fades objects once per step, and forgets about it if there hasn't been a new one
     u32 lastStep = UINT32_MAX;
     bool isSameStep = false;
+
+    // The right side of the screen, custom enter effects don't know yet if the zoom has just changed
+    float enterEdge = 0.0f;
 
     //// EFFECTS ////
 
