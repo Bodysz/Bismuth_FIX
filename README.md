@@ -7,7 +7,10 @@ Currently experimental
 
 This is a modified version of [IliasHDZ's Bismuth](https://github.com/IliasHDZ/Bismuth)
 by BodSZN, started from 1.1.1-alpha in December 2026. What changed is in
-[changelog.md](changelog.md). There are no builds here, only the source code.
+[changelog.md](changelog.md).
+
+Builds are on the [releases page](https://github.com/Bodysz/IliasHDZFork/releases),
+the mod downloads new versions by itself. The original Bismuth has to be disabled.
 
 For the original mod, you can try the latest builds from the discord server: https://discord.gg/MDbQt3w8HC
 

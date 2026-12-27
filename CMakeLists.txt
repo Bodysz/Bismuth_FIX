@@ -10,6 +10,16 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
 project(Bismuth VERSION 1.0.0)
 
+# Leaves the folder this was built in out of the binary
+if (WIN32)
+    file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}" NATIVE_SOURCE_DIR)
+    add_compile_options(
+        "/clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/="
+        "/clang:-ffile-prefix-map=${NATIVE_SOURCE_DIR}\\="
+    )
+    add_link_options("/PDBALTPATH:%_PDB%")
+endif()
+
 # I want to use `geode build` with clang but this is the only way to do it :(
 message(STATUS "Found Geode: $ENV{CMAKE_C_COMPILER}")
 if (DEFINED ENV{CMAKE_C_COMPILER})

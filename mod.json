@@ -5,7 +5,7 @@
 	},
 	"id": "iliashdzfork.bismuth",
 	"name": "IliasHDZFork",
-	"version": "v1.2.0-alpha",
+	"version": "v1.2.1-alpha",
 	"developers": ["IliasHDZ", "BodSZN"],
 	"description": "Rendering optimization mod",
 	"dependencies": {
@@ -20,7 +20,7 @@
 		"utility"
 	],
 	"links": {
-		"source": "https://github.com/IliasHDZ/Bismuth",
+		"source": "https://github.com/Bodysz/IliasHDZFork",
 		"community": "https://discord.gg/B6H6ZVJx9C"
 	},
 	"resources": {
@@ -58,6 +58,12 @@
 			"type": "bool",
 			"default": false,
 			"description": "Disables the pulsing of objects that pulse to the song"
+		},
+		"auto_update": {
+			"name": "Automatic updates",
+			"type": "bool",
+			"default": true,
+			"description": "Looks for a new version when the game starts and downloads it. It gets used the next time the game is opened."
 		}
 	}
 }

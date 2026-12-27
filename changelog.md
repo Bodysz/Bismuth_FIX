@@ -1,3 +1,6 @@
+## 1.2.1-alpha
+- New versions are now downloaded when the game starts, this can be turned off in the settings
+
 ## 1.2.0-alpha
 - Rewrote the renderer, the game now takes care of all the triggers itself
 - Added support for area, advanced follow and follow player Y triggers
