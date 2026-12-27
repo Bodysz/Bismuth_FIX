@@ -5,7 +5,7 @@
 	},
 	"id": "iliashdzfork.bismuth",
 	"name": "Bismuth",
-	"version": "v1.2.2-alpha",
+	"version": "v1.2.3-alpha",
 	"developer": "IliasHDZfork",
 	"description": "Rendering optimization mod",
 	"dependencies": {

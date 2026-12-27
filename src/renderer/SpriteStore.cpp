@@ -31,6 +31,9 @@ using namespace geode::prelude;
 // Below this, finding the visible chunks takes longer than what it saves
 #define MIN_CHUNKS_FOR_CULLING 2048
 
+// Sorting takes a while in big levels, so it only happens again once this part of the objects could have changed places
+#define ARRIVAL_STEPS 8
+
 // Tag of the children that are a lighter version of the object
 #define LIGHTER_CHILD_TAG 2
 // Tag of the children that follow the color of the object no matter what
@@ -81,7 +84,7 @@ SpriteStore::SpriteStore(
     GroupManager& groupManager,
     LiveSprites& liveSprites
 )
-    : layer(layer), nodeTable(nodeTable), groupManager(groupManager), liveSprites(liveSprites)
+    : layer(layer), nodeTable(nodeTable), groupManager(groupManager), liveSprites(liveSprites), arrivalOrder(layer)
 {
     enableSpriteMeshes = Mod::get()->getSettingValue<bool>("enable_sprite_meshes");
 
@@ -143,6 +146,7 @@ static u32 getRadiusCode(GameObject* object, float radius) {
 
 void SpriteStore::reserve(u32 objectCount) {
     objects.reserve(objectCount);
+    gameObjects.reserve(objectCount);
     instances.reserve(objectCount);
     objectStates.reserve(objectCount);
     sprites.reserve(objectCount * 2);
@@ -191,6 +195,7 @@ void SpriteStore::addObject(
     instanceCount++;
 
     objects.push_back(sorted);
+    gameObjects.push_back(object);
 }
 
 void SpriteStore::addLiveObject(GameObject* object) {
@@ -203,6 +208,7 @@ void SpriteStore::addLiveObject(GameObject* object) {
     sorted.detailQuadCount = sorted.hasColorSprite ? countSprites(object->m_colorSprite) + SPARE_LIVE_QUADS : 0;
 
     objects.push_back(sorted);
+    gameObjects.push_back(object);
     liveObjectCount++;
 }
 
@@ -764,6 +770,52 @@ struct PlacementList {
     auto end() const { return placements.begin() + count; }
 };
 
+void SpriteStore::findArrivals(const ChannelSet& blendingChannels, const ChannelSet& variableChannels) {
+    std::vector<bool> separate(objects.size());
+
+    for (usize i = 0; i < objects.size(); i++) {
+        const auto& object = objects[i];
+        u32 base = object.baseChannel, detail = object.detailChannel;
+
+        // These always blend in the same way
+        if (!object.hasColorSprite || object.neverBlends || detail == COLOR_CHANNEL_LIGHTER || detail == base)
+            continue;
+
+        if (blendingChannels[base] == blendingChannels[detail] && !variableChannels[base] && !variableChannels[detail])
+            continue;
+
+        separate[i] = true;
+        // There is no order between sprites that are just added to what's behind them
+        hasSeparateSprites |= !blendingChannels[detail] || variableChannels[detail];
+    }
+
+    if (hasSeparateSprites) {
+        auto numbers = arrivalOrder.findNumbers(gameObjects, separate);
+        for (usize i = 0; i < objects.size(); i++)
+            objects[i].arrival = numbers[i];
+
+        log::debug("Color sprites start after number {}, the last object has {}", arrivalOrder.getStart(), objects.back().uniqueID);
+    }
+
+    gameObjects.clear();
+    gameObjects.shrink_to_fit();
+}
+
+bool SpriteStore::finishAttempt(float screenRight) {
+    if (!hasSeparateSprites || objects.empty())
+        return false;
+
+    arrivalOrder.finishAttempt(screenRight);
+
+    // All of them are already in front of the objects
+    u32 lastObject = objects.back().uniqueID;
+    if (sortedArrivalStart > lastObject)
+        return false;
+
+    u32 step = hasSources ? 1 : lastObject / ARRIVAL_STEPS;
+    return arrivalOrder.getStart() - sortedArrivalStart >= step;
+}
+
 void SpriteStore::sortObject(
     const SortedObject& object,
     const ChannelSet& blendingChannels,
@@ -821,36 +873,39 @@ void SpriteStore::sortObject(
     u8 glowNode = nodeTable.find(object.zLayer, true, PARENT_MODE_GLOW);
     u32 detailOrder = object.isColorSpriteInFront ? ORDER_IN_FRONT : ORDER_BEHIND;
 
+    // Among everything with the same z order, objects are drawn in the order they have been created in
+    u32 arrival       = object.uniqueID;
+    u32 detailArrival = object.arrival != 0 ? sortedArrivalStart + object.arrival : arrival;
+
     if (object.isLive) {
         if (object.glowSprite)
-            addLiveEntry(object, object.glowSprite, glowNode, GLOW_Z_ORDER, ORDER_MAIN, object.detailQuadCount + SPARE_LIVE_QUADS);
+            addLiveEntry(object, object.glowSprite, glowNode, GLOW_Z_ORDER, arrival, ORDER_MAIN, object.detailQuadCount + SPARE_LIVE_QUADS);
 
         // This includes the color sprite if it's a child of the object
         for (const auto& placement : main)
-            addLiveEntry(object, object.object, placement.node, object.zOrder, ORDER_MAIN, object.quadCount + object.detailQuadCount);
+            addLiveEntry(object, object.object, placement.node, object.zOrder, arrival, ORDER_MAIN, object.quadCount + object.detailQuadCount);
 
         for (const auto& placement : separateDetail)
-            addLiveEntry(object, object.colorSprite, placement.node, object.zOrder, detailOrder, object.detailQuadCount);
+            addLiveEntry(object, object.colorSprite, placement.node, object.zOrder, detailArrival, detailOrder, object.detailQuadCount);
         return;
     }
 
-    addEntries(object, object.glow, glowNode, GLOW_Z_ORDER, ORDER_MAIN, DRAW_ENTRY_ALWAYS_SHOWN);
+    addEntries(object, object.glow, glowNode, GLOW_Z_ORDER, arrival, ORDER_MAIN, DRAW_ENTRY_ALWAYS_SHOWN);
 
     for (const auto& placement : main)
-        addEntries(object, object.main, placement.node, object.zOrder, ORDER_MAIN, placement.mask);
+        addEntries(object, object.main, placement.node, object.zOrder, arrival, ORDER_MAIN, placement.mask);
 
     for (const auto& placement : detail)
-        addEntries(object, object.detail, placement.node, object.zOrder, detailOrder, placement.mask);
+        addEntries(object, object.detail, placement.node, object.zOrder, arrival, detailOrder, placement.mask);
 
     for (const auto& placement : separateDetail)
-        addEntries(object, object.separateDetail, placement.node, object.zOrder, detailOrder, placement.mask);
+        addEntries(object, object.separateDetail, placement.node, object.zOrder, detailArrival, detailOrder, placement.mask);
 }
 
-// Objects with the same z order are drawn in the order they have been created in
-static u64 createSortKey(u8 node, i32 zOrder, i32 uniqueID, u32 order) {
+static u64 createSortKey(u8 node, i32 zOrder, u32 arrival, u32 order) {
     return ((u64)node << 56) |
            ((u64)std::clamp(zOrder + 0x8000, 0, 0xffff) << 40) |
-           ((u64)(uniqueID & 0x7ffffff) << 13) |
+           ((u64)std::min<u32>(arrival, 0x7ffffff) << 13) |
            order;
 }
 
@@ -859,6 +914,7 @@ void SpriteStore::addEntries(
     const SpriteRange& range,
     u8 node,
     i32 zOrder,
+    u32 arrival,
     u32 order,
     u32 mask
 ) {
@@ -869,7 +925,7 @@ void SpriteStore::addEntries(
         u32 sprite = range.start + i;
 
         pendingEntries.push_back({
-            .key = createSortKey(node, zOrder, object.uniqueID, order + i),
+            .key = createSortKey(node, zOrder, arrival, order + i),
             .entry = {
                 .startPosition  = object.startPosition,
                 .groupAndRadius = object.groupAndRadius,
@@ -885,6 +941,7 @@ void SpriteStore::addLiveEntry(
     CCSprite* sprite,
     u8 node,
     i32 zOrder,
+    u32 arrival,
     u32 order,
     u32 quadCount
 ) {
@@ -896,7 +953,7 @@ void SpriteStore::addLiveEntry(
         return;
 
     pendingEntries.push_back({
-        .key = createSortKey(node, zOrder, object.uniqueID, order),
+        .key = createSortKey(node, zOrder, arrival, order),
         .entry = {
             .startPosition  = object.startPosition,
             .groupAndRadius = 0,
@@ -1017,6 +1074,7 @@ std::vector<u32> SpriteStore::getSortedOrder() const {
 
 void SpriteStore::sortSprites(const ChannelSet& blendingChannels, const ChannelSet& variableChannels) {
     liveSprites.clearParts();
+    sortedArrivalStart = arrivalOrder.getStart();
     pendingEntries.clear();
     pendingEntries.reserve(spriteTriangleCounts.size() + liveObjectCount);
 

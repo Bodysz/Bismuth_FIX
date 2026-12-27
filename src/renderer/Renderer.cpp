@@ -291,6 +291,7 @@ void Renderer::addObjects(LoadingTimes& times) {
     );
     findVariableChannels();
 
+    spriteStore.findArrivals(blendingChannels, variableChannels);
     spriteStore.sortSprites(blendingChannels, variableChannels);
 
     if (!spriteStore.isValid())
@@ -477,6 +478,17 @@ void Renderer::reset() {
 
     // This makes all the enter effects start over
     frame += 2;
+
+    if (gameTimer == 0.0)
+        return;
+
+    const auto& state = layer->m_gameState;
+    float screenRight = state.m_cameraPosition.x + CCDirector::get()->getWinSize().width / state.m_cameraZoom;
+
+    if (spriteStore.finishAttempt(screenRight)) {
+        spriteStore.sortSprites(blendingChannels, variableChannels);
+        spriteStore.createBuffers();
+    }
 }
 
 void Renderer::updateMirrorState() {

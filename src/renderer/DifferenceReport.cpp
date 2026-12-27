@@ -387,6 +387,14 @@ void DifferenceReport::addLine(Kind kind, GameObject* object, const Quad* expect
         file << fmt::format(" color {},{},{},{}", quad->color.r, quad->color.g, quad->color.b, quad->color.a);
     }
 
+    if (kind == Kind::ORDER) {
+        file << fmt::format(
+            "\tarrival {} {}",
+            gameSprites[expected->order].sprite->getOrderOfArrival(),
+            gameSprites[actual->order].sprite->getOrderOfArrival()
+        );
+    }
+
     // Tells apart what the game has set from what it should be right now
     if (kind == Kind::COLOR && object) {
         auto layer = renderer.getPlayLayer();

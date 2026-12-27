@@ -408,8 +408,8 @@ bool ObjectClassifier::isSupported(GameObject* object) {
     if (!areaTargets.isSupported(object) || areaTargets.isParentOfLiveObject(object))
         return false;
 
-    // The game doesn't move these in every direction
-    if (object->m_tempOffsetXRelated && areaTargets.isAffected(object))
+    // Speed portals always keep their x position, no matter how their groups are moved
+    if (object->m_tempOffsetXRelated && (object->m_groupCount > 0 || areaTargets.isAffected(object)))
         return false;
 
     if (object->m_enterChannel < 0 || object->m_enterChannel >= ENTER_CHANNEL_LIMIT)

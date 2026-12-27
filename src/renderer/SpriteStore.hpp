@@ -7,6 +7,7 @@
 #include <bitset>
 #include <map>
 #include <unordered_map>
+#include "ArrivalOrder.hpp"
 #include "BatchNodeTable.hpp"
 #include "Buffer.hpp"
 #include "GroupManager.hpp"
@@ -72,6 +73,12 @@ public:
     */
     void sortSprites(const ChannelSet& blendingChannels, const ChannelSet& variableChannels);
 
+    // Has to be done once before sorting, while all the objects are still in their sections
+    void findArrivals(const ChannelSet& blendingChannels, const ChannelSet& variableChannels);
+
+    // Returns true if the sprites aren't in the right order anymore because of it
+    bool finishAttempt(float screenRight);
+
     void createBuffers();
 
     /*
@@ -131,6 +138,8 @@ private:
         bool neverBlends = false;
         u16 baseChannel = 0;
         u16 detailChannel = 0;
+        // The number the color sprite gets while it's a sprite of its own, zero if that's not known
+        u32 arrival = 0;
 
         SpriteRange glow;
         SpriteRange main;
@@ -253,9 +262,17 @@ private:
 
     void sortObject(const SortedObject& object, const ChannelSet& blendingChannels, const ChannelSet& variableChannels);
 
-    void addEntries(const SortedObject& object, const SpriteRange& range, u8 node, i32 zOrder, u32 order, u32 mask);
+    void addEntries(const SortedObject& object, const SpriteRange& range, u8 node, i32 zOrder, u32 arrival, u32 order, u32 mask);
 
-    void addLiveEntry(const SortedObject& object, cocos2d::CCSprite* sprite, u8 node, i32 zOrder, u32 order, u32 quadCount);
+    void addLiveEntry(
+        const SortedObject& object,
+        cocos2d::CCSprite* sprite,
+        u8 node,
+        i32 zOrder,
+        u32 arrival,
+        u32 order,
+        u32 quadCount
+    );
 
     // The indices of the pending entries, sorted by their keys
     std::vector<u32> getSortedOrder() const;
@@ -288,6 +305,12 @@ private:
     u32 liveObjectCount = 0;
 
     std::vector<SortedObject> objects;
+    // Same as above, but only until the arrivals are known
+    std::vector<GameObject*> gameObjects;
+    ArrivalOrder arrivalOrder;
+    u32 sortedArrivalStart = 0;
+    bool hasSeparateSprites = false;
+
     std::vector<Sprite> sprites;
     std::vector<u8> spriteTriangleCounts;
     // These are only for debugging

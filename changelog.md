@@ -1,3 +1,8 @@
+## 1.2.3-alpha
+- Fixed the detail part of some blocks showing up behind the blocks next to them
+- Fixed groups with triggers in them ending up in the wrong place after a silent move trigger
+- Fixed speed portals moving sideways with their groups
+
 ## 1.2.2-alpha
 - Changed the name of the mod in the mod list
 

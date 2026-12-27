@@ -199,11 +199,21 @@ class $modify(RendererGJBaseGameLayer, GJBaseGameLayer) {
         auto renderer = Renderer::get(this);
         auto group    = renderer && object->m_isSilent ? getGroup(object->m_targetGroupID) : nullptr;
 
-        if (!group || group->count() == 0)
+        if (!group)
             return GJBaseGameLayer::triggerMoveCommand(object);
 
-        // All the objects are moved by the same amount
-        auto target = static_cast<GameObject*>(group->objectAtIndex(0));
+        // All the objects are moved by the same amount, except for the ones that always keep their x position
+        GameObject* target = nullptr;
+        for (auto member : CCArrayExt<GameObject*, false>(group)) {
+            if (!member->m_tempOffsetXRelated) {
+                target = member;
+                break;
+            }
+        }
+
+        if (!target)
+            return GJBaseGameLayer::triggerMoveCommand(object);
+
         glm::dvec2 previous = { target->m_positionX, target->m_positionY };
 
         GJBaseGameLayer::triggerMoveCommand(object);

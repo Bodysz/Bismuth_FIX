@@ -147,6 +147,16 @@ void LevelReducer::reduceGroup(usize groupId) {
             keptObjects.push_back(static_cast<GameObject*>(staticGroup->objectAtIndex(0)));
     }
 
+    // At least one of them has to show how far a silent move trigger has moved the group
+    auto canMove = [](GameObject* object) { return !object->m_tempOffsetXRelated; };
+    auto objects = CCArrayExt<GameObject*, false>(group);
+
+    if (std::none_of(objects.begin(), objects.end(), [&](GameObject* object) { return canMove(object) && isNeeded(object); })) {
+        auto movable = std::find_if(objects.begin(), objects.end(), canMove);
+        if (movable != objects.end())
+            keptObjects.push_back(*movable);
+    }
+
     for (auto object : keptObjects)
         exceptions.insert(object);
 
