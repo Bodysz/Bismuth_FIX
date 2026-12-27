@@ -4,9 +4,9 @@
 		"win": "2.2091"
 	},
 	"id": "iliashdzfork.bismuth",
-	"name": "IliasHDZFork",
-	"version": "v1.2.1-alpha",
-	"developers": ["IliasHDZ", "BodSZN"],
+	"name": "Bismuth",
+	"version": "v1.2.2-alpha",
+	"developer": "IliasHDZfork",
 	"description": "Rendering optimization mod",
 	"dependencies": {
 		"geode.node-ids": ">=v1.20.0"

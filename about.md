@@ -1,5 +1,7 @@
 # Bismuth
 
+Modified version of IliasHDZ's Bismuth by BodSZN.
+
 <cr>WARNING: This mod is still experimental and most 2.2 levels
 will look broken. It is still a work-in-progress!</c>
 

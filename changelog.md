@@ -1,3 +1,6 @@
+## 1.2.2-alpha
+- Changed the name of the mod in the mod list
+
 ## 1.2.1-alpha
 - New versions are now downloaded when the game starts, this can be turned off in the settings
 
