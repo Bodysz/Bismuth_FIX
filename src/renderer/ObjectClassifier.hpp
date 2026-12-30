@@ -42,7 +42,21 @@ private:
         SPECIAL
     };
 
+    // Triggers that have groups nothing else has
+    enum class TriggerKind {
+        FOLLOW,
+        GRADIENT,
+        SFX,
+        CHECKPOINT,
+        KEYFRAME,
+        ENHANCED,
+        OTHER
+    };
+
     Kind getKind(GameObject* object);
+
+    TriggerKind getTriggerKind(EffectGameObject* trigger);
+    static TriggerKind findTriggerKind(EffectGameObject* trigger);
 
     void findSpecialGroups();
 
@@ -50,9 +64,20 @@ private:
 
     void addTrigger(EffectGameObject* trigger);
 
+    void addPositionTargets(std::initializer_list<int> ids);
+
     // Leaves groups to the game that lose too much of their precision while turning or scaling
     void addDriftingGroup(EffectGameObject* trigger);
     float getGroupRadius(int id, cocos2d::CCPoint center);
+    // Something that rotates or scales a group
+    struct GroupChange {
+        float position;
+        float drift;
+        glm::vec2 growth;
+    };
+
+    static float getHighestDrift(std::vector<GroupChange>& changes);
+
     void findDriftingGroups();
 
     // Whether the GPU can show all the images of an animated object
@@ -62,12 +87,20 @@ private:
 
     static bool hasOnlySprites(cocos2d::CCSprite* sprite);
 
+    Kind findKind(GameObject* object, void* table);
+
 private:
     PlayLayer* layer;
     BatchNodeTable& nodeTable;
 
     // All objects of the same class have the same virtual table
     std::unordered_map<void*, Kind> kinds;
+    void* lastTable = nullptr;
+    Kind lastKind = Kind::SPECIAL;
+
+    std::unordered_map<void*, TriggerKind> triggerKinds;
+    void* lastTriggerTable = nullptr;
+    TriggerKind lastTriggerKind = TriggerKind::OTHER;
 
     // Whether all the images of an animated object can be used, by object id
     std::unordered_map<int, bool> usableImages;
@@ -83,6 +116,7 @@ private:
     std::set<int> areaTargetGroups;
     std::set<int> unsupportedTargets;
     std::set<int> positionTargets;
+    std::bitset<GROUP_ID_COUNT> knownPositionTargets;
     std::vector<std::pair<float, int>> driftingGroups;
 
     struct GroupShape {
@@ -91,4 +125,5 @@ private:
         double spread;
     };
     std::unordered_map<int, GroupShape> groupShapes;
+    std::unordered_map<int, std::vector<GroupChange>> groupChanges;
 };

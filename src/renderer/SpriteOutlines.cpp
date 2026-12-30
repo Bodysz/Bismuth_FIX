@@ -1,6 +1,6 @@
 #include "SpriteOutlines.hpp"
 #include "Buffer.hpp"
-#include "Shader.hpp"
+#include "RendererShaders.hpp"
 #include "../../resources/shaders/headers/shared.h"
 
 #include <algorithm>
@@ -248,13 +248,9 @@ SpriteOutlines::SpriteOutlines() {
     });
 }
 
-Shader* SpriteOutlines::getPixelShader() {
-    // Most of the time, all the textures are already known
-    if (!hasLoadedShader) {
-        hasLoadedShader = true;
-        pixelShader = Shader::createCompute("visiblePixels.comp");
-    }
-    return pixelShader.get();
+static Shader* getPixelShader() {
+    auto& shaders = RendererShaders::get();
+    return shaders.load() ? shaders.getVisiblePixels() : nullptr;
 }
 
 //// SHAPES ////

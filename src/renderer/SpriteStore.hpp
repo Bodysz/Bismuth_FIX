@@ -44,6 +44,8 @@ public:
         Sprite sprite;
         VisibleSprite visible;
         u8 node;
+        // For the ones that are still updated by the game, everything above is empty
+        std::optional<u32> liveQuad;
     };
 
     SpriteStore(PlayLayer* layer, BatchNodeTable& nodeTable, GroupManager& groupManager, LiveSprites& liveSprites);
@@ -342,6 +344,7 @@ private:
     std::unordered_map<ObjectInfo, u32, WordHash> objectInfoIndices;
     std::unordered_map<ShapeKey, Shape, WordHash> shapes;
     // Objects of the same kind are often next to each other
+    u32 lastObjectInfo = 0;
     ShapeKey lastShapeKey = {};
     const Shape* lastShape = nullptr;
 

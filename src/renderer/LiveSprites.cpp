@@ -65,6 +65,7 @@ void LiveSprites::update(const std::vector<CCSpriteBatchNode*>& nodes) {
     filledParts.clear();
     remainingQuads.assign(nodes.size(), QuadRange {});
     quads.clear();
+    owners.clear();
 
     for (usize i = 0; i < nodes.size(); i++) {
         auto children = nodes[i]->getChildren();
@@ -73,6 +74,7 @@ void LiveSprites::update(const std::vector<CCSpriteBatchNode*>& nodes) {
 
         nodes[i]->sortAllChildren();
         nodeQuads.clear();
+        nodeOwners.clear();
 
         for (auto sprite : CCArrayExt<CCSprite*, false>(children)) {
             if (!ignoredSprites.empty() && ignoredSprites.contains(sprite))
@@ -84,6 +86,8 @@ void LiveSprites::update(const std::vector<CCSpriteBatchNode*>& nodes) {
             auto it = partInfos.find(getKey(sprite, i));
             if (it == partInfos.end()) {
                 appendQuads(sprite, nodeQuads);
+                if (!ignoredSprites.empty())
+                    nodeOwners.resize(nodeQuads.size(), sprite);
                 continue;
             }
 
@@ -100,10 +104,16 @@ void LiveSprites::update(const std::vector<CCSpriteBatchNode*>& nodes) {
                 nodeQuads.insert(nodeQuads.end(), quads.begin() + start, quads.end());
                 quads.resize(start);
             }
+
+            if (!ignoredSprites.empty()) {
+                nodeOwners.resize(nodeQuads.size(), sprite);
+                owners.resize(quads.size(), sprite);
+            }
         }
 
         remainingQuads[i] = { (u32)quads.size(), (u32)nodeQuads.size() };
         quads.insert(quads.end(), nodeQuads.begin(), nodeQuads.end());
+        owners.insert(owners.end(), nodeOwners.begin(), nodeOwners.end());
     }
 
     uploadParts();

@@ -60,6 +60,13 @@ uint getStateAge(uint state) {
 #define IMAGE_STATE_INDEX(S)  ((S) & 0xffu)
 #define IMAGE_STATE_IS_KNOWN  0x100u
 #define IMAGE_STATE_IS_HIDDEN 0x200u
+// How the detail color was in the last two frames, one of the values below
+#define IMAGE_STATE_DETAIL(S)      (((S) >> 10) & 0x3u)
+#define IMAGE_STATE_LAST_DETAIL(S) (((S) >> 12) & 0x3u)
+
+#define DETAIL_HAS_COLOR 0u
+#define DETAIL_IS_BLACK  1u
+#define DETAIL_IS_HIDDEN 2u
 
 #define COLOR_STATE_IS_BLACK  0x1u
 #define COLOR_STATE_WAS_BLACK 0x2u
@@ -442,7 +449,16 @@ vec3 applyAreaTints(
 // Finds the image that is shown at the moment
 uint getCurrentImage(Sprite sprite) {
     uint count = SPRITE_FLAGS_IMAGE_COUNT(sprite.flags);
-    uint image = uint(max(floor(u_levelTime / sprite.origin.x), 0.0));
+    float imageTime = sprite.origin.x;
+
+    // A division is not always rounded correctly on the GPU, but this has to change at the same time as in the game
+    float number       = round(u_levelTime / imageTime);
+    float stepSize     = number - uintBitsToFloat(floatBitsToUint(number) - 1u);
+    precise float rest = fma(-number, imageTime, u_levelTime);
+    if (rest < -0.5 * stepSize * imageTime)
+        number -= 1.0;
+
+    uint image = uint(max(number, 0.0));
 
     image = (image + uint(sprite.origin.y)) % count;
     if ((sprite.flags & SPRITE_FLAG_IS_REVERSED) != 0u)
@@ -899,19 +915,47 @@ vec3 getObjectColor(ObjectInfo info, uint baseChannel, uint detailChannel, uint 
     Tells if the object was black the last time it was on the screen. The game has
     already hidden an object like that when an area trigger gives it another color,
     it only gets to be seen in the frame after that.
+
+    'isNewBlack' is for objects that have only just come onto the screen, the game
+    has usually already looked at them before that.
 */
-bool wasBlack(uint instanceIndex, bool isBlack) {
+bool wasBlack(uint instanceIndex, bool isBlack, bool isNewBlack) {
     uint state = u_objectStates[instanceIndex].color;
     uint age   = getStateAge(state);
 
     // Another sprite of the object could have been here already
     bool ret = age == 0u
         ? (state & COLOR_STATE_WAS_BLACK) != 0u
-        : (state & COLOR_STATE_IS_BLACK) != 0u;
+        : (state & COLOR_STATE_IS_BLACK) != 0u || (isNewBlack && age > 1u);
 
     u_objectStates[instanceIndex].color =
         (isBlack ? COLOR_STATE_IS_BLACK : 0u) | (ret ? COLOR_STATE_WAS_BLACK : 0u) | (u_frame << 16);
     return ret;
+}
+
+/*
+    Detail colors are set again in every frame, even if they are still the same. The game
+    counts how often it got black and starts over after two of them, so a detail part that
+    is black and blending is only hidden in every second frame.
+
+    Returns the part of the image state that has to be stored for this.
+*/
+uint getDetailState(uint instanceIndex, bool isBlack) {
+    uint state = u_objectStates[instanceIndex].image;
+    uint age   = getStateAge(state);
+
+    // Another sprite of the object could have been here already
+    uint last = age == 0u ? IMAGE_STATE_LAST_DETAIL(state) : IMAGE_STATE_DETAIL(state);
+
+    // The game goes on with this while the object is off the screen
+    if (last != DETAIL_HAS_COLOR && age > 1u && (age & 1u) == 0u)
+        last = DETAIL_IS_BLACK + DETAIL_IS_HIDDEN - last;
+
+    uint next = DETAIL_HAS_COLOR;
+    if (isBlack)
+        next = last == DETAIL_IS_BLACK ? DETAIL_IS_HIDDEN : DETAIL_IS_BLACK;
+
+    return (next << 10) | (last << 12);
 }
 
 /*
@@ -1163,17 +1207,33 @@ bool processEntry(DrawEntry entry, out Result result) {
 
     opacity = floor(opacity * area.opacity);
 
+    // Area triggers can give the detail part another color before it gets to be hidden
+    bool canHideDetail = isDetailBlending && !hasAreas &&
+                         (info.flags & (OBJECT_FLAG_HAS_DETAIL | OBJECT_FLAG_ALWAYS_ANIMATES)) == OBJECT_FLAG_HAS_DETAIL;
+    uint detailState   = 0u;
+
     if (keepsImage) {
         float objectOpacity = floor(opacity * info.objectOpacity);
 
-        bool isVisible = objectOpacity * (getChannelOpacity(baseChannel) * state.opacity) >= 1.0 &&
-                         !(isBaseBlending && getObjectColor(info, baseChannel, 0u, state.pulseIndex, false) == vec3(0.0));
+        bool isHidden = false;
+        if (isBaseBlending && (info.flags & OBJECT_FLAG_IS_BLACK) == 0u) {
+            bool isBlack = getObjectColor(info, baseChannel, 0u, state.pulseIndex, false) == vec3(0.0);
+            isHidden = wasBlack(sprite.instance, isBlack, !hasAreas) && isBlack;
+        }
 
-        if ((info.flags & OBJECT_FLAG_HAS_DETAIL) != 0u)
+        bool isVisible = objectOpacity * (getChannelOpacity(baseChannel) * state.opacity) >= 1.0 && !isHidden;
+
+        if (canHideDetail)
+            detailState = getDetailState(
+                sprite.instance,
+                getObjectColor(info, baseChannel, detailChannel, state.pulseIndex, true) == vec3(0.0)
+            );
+
+        if ((info.flags & OBJECT_FLAG_HAS_DETAIL) != 0u && IMAGE_STATE_DETAIL(detailState) != DETAIL_IS_HIDDEN)
             isVisible = isVisible || objectOpacity * (getChannelOpacity(detailChannel) * state.opacity) >= 1.0;
 
         u_objectStates[sprite.instance].image =
-            image | IMAGE_STATE_IS_KNOWN | (isVisible ? 0u : IMAGE_STATE_IS_HIDDEN) | (u_frame << 16);
+            image | IMAGE_STATE_IS_KNOWN | (isVisible ? 0u : IMAGE_STATE_IS_HIDDEN) | detailState | (u_frame << 16);
     }
 
     //// APPLY MIRROR PORTAL ////
@@ -1224,11 +1284,14 @@ bool processEntry(DrawEntry entry, out Result result) {
     bool isGlow        = opacitySource == SPRITE_OPACITY_GLOW;
     bool isSpecialGlow = isGlow && (info.flags & OBJECT_FLAG_SPECIAL_GLOW_COLOR) != 0u;
 
-    // The game keeps track of the color of these, even if they are entirely transparent
-    bool hasColorState = state.areaClass != 0u && isBaseBlending && (info.flags & OBJECT_FLAG_IS_BLACK) == 0u;
+    // The game keeps track of the color of these
+    bool hasColorState = (hasAreas || u_isOpacityUsed != 0u) && isBaseBlending && (info.flags & OBJECT_FLAG_IS_BLACK) == 0u;
 
-    // And the glow could still have the opacity from before
-    if (opacity <= 0.0 && !isGlow && !hasColorState)
+    // A black detail part can only be noticed by its opacity
+    bool hasDetailState = u_isOpacityUsed != 0u && canHideDetail && opacitySource == SPRITE_OPACITY_DETAIL;
+
+    // Even if they are entirely transparent. The glow could still have the opacity from before.
+    if (opacity <= 0.0 && !isGlow && !(hasColorState && hasAreas) && !hasDetailState)
         return false;
 
     //// CALCULATE COLOR ////
@@ -1253,16 +1316,24 @@ bool processEntry(DrawEntry entry, out Result result) {
                 isBaseBlending, area.opacity != 1.0, isSpecialGlow, exactOpacity
             );
             opacity = floor(opacity * info.glowOpacity);
-        } else if (!isDetail && isBaseBlending && opacitySource != SPRITE_OPACITY_STATIC) {
-            // Black objects disappear entirely when they are blending
+        } else if (!isDetail && isBaseBlending && canBeBlack && opacitySource != SPRITE_OPACITY_STATIC) {
+            // Objects that turn black disappear entirely when they are blending
             bool isHidden = isBlack && canHide;
 
             if (hasColorState) {
-                bool isBlackAgain = wasBlack(sprite.instance, isBlack) || isEnterTinted;
-                isHidden = (isBlackAtFirst && isBlackAgain) || isHidden;
+                bool isBlackAgain = wasBlack(sprite.instance, isBlack, !hasAreas) || isEnterTinted;
+                isHidden = (isBlackAtFirst && isBlackAgain) || (isHidden && u_isOpacityUsed == 0u);
             }
 
             if (isHidden)
+                return false;
+        } else if (hasDetailState) {
+            if (!keepsImage) {
+                detailState = getDetailState(sprite.instance, objectColor == vec3(0.0));
+                u_objectStates[sprite.instance].image = detailState | (u_frame << 16);
+            }
+
+            if (IMAGE_STATE_DETAIL(detailState) == DETAIL_IS_HIDDEN)
                 return false;
         }
 
@@ -1279,8 +1350,9 @@ bool processEntry(DrawEntry entry, out Result result) {
             color = objectColor;
         }
 
-        // Nothing would be added to what is behind it
-        if (isGlow && color == vec3(0.0))
+        // Nothing would be added to what is behind it, besides the opacity
+        bool isAdded = isGlow || (isDetail ? isDetailBlending : isBaseBlending && opacitySource != SPRITE_OPACITY_STATIC);
+        if (isAdded && u_isOpacityUsed == 0u && color == vec3(0.0))
             return false;
     }
 

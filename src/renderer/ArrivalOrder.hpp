@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include <Geode/Geode.hpp>
 #include <common.hpp>
 
@@ -40,7 +42,30 @@ private:
         bool isOn;
     };
 
-    void findToggles(PlayLayer* layer);
+    /*
+        How far the right side of the screen gets ahead of everything that moves with the same groups,
+        for every step of the level. An object is on the screen once this is more than its own position.
+    */
+    using Lead = std::vector<float>;
+
+    void findTriggers(PlayLayer* layer);
+    void addToggle(EffectGameObject* trigger);
+
+    // When the right side of the screen is at every step of the level
+    void findTimes(float levelLength);
+    float getTime(float position) const;
+    float getPosition(float time) const;
+
+    // How far a group has moved to the right at every step of the level
+    const std::vector<float>& getOffsets(i32 group);
+    // Rotate triggers take a number for every group they turn around an object, each time the game updates
+    void countRotations();
+
+    // Returns nullptr if nothing moves the object to the side
+    const Lead* getLead(GameObject* object);
+
+    // Where the right side of the screen is once it reaches an object that starts at 'left'
+    float findMeeting(const Lead& lead, float left) const;
 
     /*
         Objects of a group that's turned on later than that enter all at once.
@@ -48,16 +73,30 @@ private:
     */
     float waitForGroups(GameObject* object, float position) const;
 
-    Entrance getEntrance(GameObject* object) const;
+    Entrance getEntrance(GameObject* object);
 
     static u32 getColumn(float x);
 
 private:
+    PlayLayer* layer;
     float startPosition;
+    // Distance between the player and the right side of the screen
+    float playerDistance;
     u32 start = 0;
 
     std::unordered_map<i32, std::vector<Toggle>> toggles;
 
+    std::vector<EffectGameObject*> rotations;
+    std::unordered_map<i32, std::vector<EffectGameObject*>> moves;
+    std::unordered_map<i32, std::vector<float>> offsets;
+    std::map<std::vector<i32>, Lead> leads;
+    // Objects next to each other usually have the same groups
+    std::vector<i32> lastGroups;
+    const Lead* lastLead = nullptr;
+    std::vector<float> times;
+
+    // How many numbers go to something that isn't sorted by them, for every step of the level
+    std::vector<u32> otherCounts;
     // How many numbers have been given out by the time the screen reaches a column
     std::vector<u32> columnCounts;
 };

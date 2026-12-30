@@ -53,11 +53,15 @@ std::size_t std::hash<GroupCombination>::operator()(const GroupCombination& comb
 GroupCombinationIndex GroupManager::addObject(GameObject* object, bool isStatic, u32 areaClass) {
     auto comb = GroupCombination(object, isStatic, areaClass);
 
+    if (!groupCombinations.empty() && groupCombinations[lastCombination] == comb)
+        return lastCombination;
+
     auto [it, isNew] = groupCombinationIndicies.try_emplace(comb, groupCombinations.size());
     if (isNew)
         groupCombinations.push_back(comb);
 
-    return it->second;
+    lastCombination = it->second;
+    return lastCombination;
 }
 
 void GroupManager::finish() {

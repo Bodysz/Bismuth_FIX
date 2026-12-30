@@ -190,6 +190,8 @@ private:
 private:
     std::unordered_map<GroupCombination, GroupCombinationIndex> groupCombinationIndicies;
     std::vector<GroupCombination> groupCombinations;
+    // Objects that were placed together are often in the same groups
+    GroupCombinationIndex lastCombination = 0;
 
     /*
         Every group combination a group is part of. This is one big list

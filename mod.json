@@ -5,7 +5,7 @@
 	},
 	"id": "iliashdzfork.bismuth",
 	"name": "Bismuth",
-	"version": "v1.2.5-alpha",
+	"version": "v1.2.6-alpha",
 	"developer": "IliasHDZfork",
 	"description": "Rendering optimization mod",
 	"dependencies": {
@@ -58,6 +58,12 @@
 			"type": "bool",
 			"default": false,
 			"description": "Disables the pulsing of objects that pulse to the song"
+		},
+		"fast_loading": {
+			"name": "Fast level loading",
+			"type": "bool",
+			"default": true,
+			"description": "Creates the objects of a level while its page is open, and as many as possible at once for the ones that are left. Also shortens the fade at the start of a level."
 		},
 		"auto_update": {
 			"name": "Automatic updates",

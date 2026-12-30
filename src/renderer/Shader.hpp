@@ -4,6 +4,7 @@
 
 #include <string>
 #include <map>
+#include <vector>
 
 struct ShaderSources {
     std::string vertexSource;
@@ -21,6 +22,25 @@ public:
     );
 
     static UPtr<Shader> createCompute(const asp::fs::Path& path, std::map<std::string, std::string> macroVariables = {});
+
+    // These don't wait for the driver, finish() has to be called before the shader can be used
+    static UPtr<Shader> start(
+        const asp::fs::Path& vertexPath,
+        const asp::fs::Path& fragmentPath,
+        std::map<std::string, std::string> macroVariables = {}
+    );
+
+    static UPtr<Shader> startCompute(const asp::fs::Path& path, std::map<std::string, std::string> macroVariables = {});
+
+    // Makes the driver finish right away unless enableBackgroundCompilation() has been called
+    bool isReady() const;
+
+    // Waits for the driver and prints the errors, if there are any
+    bool finish();
+
+    // A program is lost together with the OpenGL context it has been made for
+    bool exists() const;
+    void abandon();
 
     inline bool isInUse() const {
         i32 boundProgram;
@@ -93,7 +113,21 @@ private:
         u32 index;
     };
 
+    struct Stage {
+        i32 type;
+        u32 shader;
+    };
+
+    void addStage(i32 type, const std::string& code);
+    void link(const std::string& name);
+    void deleteStages();
+
     u32 program = 0;
+    std::string label;
+
+    // These are gone once the program is ready
+    std::vector<Stage> stages;
+
     std::map<std::string, BufferBinding> bufferBindings;
     u32 bufferBindingCounter = 0;
 };

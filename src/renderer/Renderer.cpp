@@ -1,4 +1,5 @@
 #include "Renderer.hpp"
+#include "ObjectPrefetcher.hpp"
 #include "LevelReducer.hpp"
 #include "../HotKey.hpp"
 #include "../profiler.hpp"
@@ -150,15 +151,13 @@ bool Renderer::init() {
     disableObjectPulse = Mod::get()->getSettingValue<bool>("disable_object_pulse");
 
     // Without shaders, the level should be left the way it is
-    chunkCullingShader = Shader::createCompute("chunkCulling.comp");
-    cullingShader = Shader::createCompute("objectCulling.comp");
-    drawingShader = Shader::create("objectDrawing.vert", "objectDrawing.frag");
-    if (!chunkCullingShader || !cullingShader || !drawingShader)
+    if (!shaders.load())
         return false;
 
-    mvpLocation             = drawingShader->location("u_mvp");
-    directQuadStartLocation = drawingShader->location("u_directQuadStart");
-    drawingShader->setInt("u_spriteSheetTexture", 0);
+    auto& drawingShader = shaders.getDrawing();
+    mvpLocation             = drawingShader.location("u_mvp");
+    directQuadStartLocation = drawingShader.location("u_directQuadStart");
+    drawingShader.setInt("u_spriteSheetTexture", 0);
 
     times.add("shaders");
     if (debugToolsEnabled)
@@ -181,7 +180,7 @@ bool Renderer::init() {
 
     debugText = DebugText::create();
     debugText->setVisible(false);
-    layer->addChild(debugText, 1000);
+    addChild(debugText);
 
     setID("renderer"_spr);
     setEnabled(true);
@@ -204,7 +203,7 @@ bool Renderer::init() {
 #define PORTAL_BACK_ID 38
 #define TELEPORT_EXIT_ID 749
 
-#define PORTAL_COLOR_MAX_OBJECTS 1000
+#define PORTAL_COLOR_MAX_OBJECTS 5000
 
 void Renderer::addObjects(LoadingTimes& times) {
     ObjectClassifier classifier(layer, nodeTable);
@@ -218,8 +217,11 @@ void Renderer::addObjects(LoadingTimes& times) {
     spriteStore.reserve(layer->m_objects->count());
 
     GameObject* lastPortal = nullptr;
+    ObjectPrefetcher prefetcher(layer->m_objects);
 
     for (auto object : CCArrayExt<GameObject*, false>(layer->m_objects)) {
+        prefetcher.advance();
+
         bool isDrawable  = classifier.isDrawable(object);
         bool isSupported = classifier.isSupported(object);
 
@@ -241,7 +243,9 @@ void Renderer::addObjects(LoadingTimes& times) {
                 // The game uses this to tell apart objects that only have to be moved once per frame
                 bool isStatic = !object->m_isDecoration2;
 
-                auto portalColor = portalColors.find(object->m_mainColorKeyIndex);
+                auto portalColor = object->m_mainColorKeyIndex > 0
+                    ? portalColors.find(object->m_mainColorKeyIndex)
+                    : portalColors.end();
 
                 spriteStore.addObject(
                     object,
@@ -268,7 +272,7 @@ void Renderer::addObjects(LoadingTimes& times) {
             gpuObjects.insert(object);
             objectsToRemove.push_back(object);
 
-            if (classifier.isPositionUsed(object) && areaTargets.isAffected(object))
+            if (areaTargets.isAffected(object) && classifier.isPositionUsed(object))
                 areaEffects.trackObject(object);
         }
     }
@@ -670,6 +674,8 @@ void Renderer::updateGameState() {
     gameState.u_mirrorState  = mirrorState;
     gameState.u_attempt      = attempt;
 
+    gameState.u_isOpacityUsed = isOpacityUsed();
+
     // Even the objects that can't be seen are put back at the end
     bool isMirroring = (gameState.u_flipProgress > 0.0f && gameState.u_flipProgress < 1.0f) ||
                        (mirrorState & MIRROR_STATE_IS_FINISHED) != 0;
@@ -695,6 +701,11 @@ void Renderer::updateGameState() {
     updateEnterEffects();
 }
 
+bool Renderer::isOpacityUsed() const {
+    // The level gets drawn into another image first while there are shaders
+    return layer->m_shaderLayer && layer->m_shaderLayer->isVisible();
+}
+
 glm::dvec2 Renderer::getCameraCenter() const {
     auto winSize = CCDirector::get()->getWinSize();
     const auto& state = layer->m_gameState;
@@ -712,6 +723,10 @@ void Renderer::prepareFrame(const kmMat4& mvp) {
 
     isOutdated = false;
     lastDirectorFrame = directorFrame;
+
+    // Another level could have used the same shader in the meantime
+    currentMVP = {};
+    currentDirectQuadStart = INT32_MIN;
 
     // The game can draw the same thing more than once
     if (isNewFrame)
@@ -780,11 +795,11 @@ void Renderer::cullSprites() {
         liveSprites.bindForCulling();
 
         if (spriteStore.hasChunkCulling()) {
-            chunkCullingShader->use();
+            shaders.getChunkCulling().use();
             spriteStore.dispatchChunkCulling();
         }
 
-        cullingShader->use();
+        shaders.getCulling().use();
         spriteStore.dispatchCulling();
 
         cullingTimer.stop();
@@ -811,7 +826,7 @@ void Renderer::drawBatchNode(CCSpriteBatchNode* original, u8 index) {
         return;
 
     includeVisibleArea(mvp);
-    drawingShader->use();
+    shaders.getDrawing().use();
 
     // Most of the nodes are in the same place
     if (std::memcmp(&mvp, &currentMVP, sizeof(kmMat4)) != 0) {

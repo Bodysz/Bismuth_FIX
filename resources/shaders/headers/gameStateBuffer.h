@@ -74,6 +74,9 @@ UNIFORM_BUFFER(GAME_STATE_BUFFER_BINDING) GameStateBuffer {
     // Counts from 1 to ATTEMPT_LIMIT - 1 and then starts over
     uint  u_attempt;
 
+    // Whether something looks at the opacity of the image afterwards, only the shader triggers do that
+    uint  u_isOpacityUsed;
+
     // Active effect per channel, entering in the low 16 bits and leaving in the high 16 bits
     uvec4 u_enterEffects[ENTER_CHANNEL_LIMIT / 4];
 };

@@ -726,10 +726,15 @@ u32 SpriteStore::getObjectInfo(GameObject* object, GameObject* colorOwner, u32 p
     info.colorChannels = getColorChannel(colorOwner->m_activeMainColorID) |
                          (getColorChannel(detailOwner->m_activeDetailColorID) << 16);
 
+    if (!objectInfos.empty() && objectInfos[lastObjectInfo] == info)
+        return lastObjectInfo;
+
     auto [it, isNew] = objectInfoIndices.try_emplace(info, (u32)objectInfos.size());
     if (isNew)
         objectInfos.push_back(info);
-    return it->second;
+
+    lastObjectInfo = it->second;
+    return lastObjectInfo;
 }
 
 //// SORTING ////
@@ -1267,17 +1272,31 @@ std::vector<SpriteStore::DrawnSprite> SpriteStore::readDrawnSprites() {
         for (u32 chunk = range.start; chunk < range.start + range.count; chunk++) {
             const auto& command = commands[chunk];
             u32 previous = UINT32_MAX;
+            u32 previousLive = UINT32_MAX;
 
             for (u32 i = command.first / 3; i < (command.first + command.count) / 3; i++) {
+                if ((triangles[i] & CULLED_TRIANGLE_IS_LIVE) != 0) {
+                    u32 quad = (triangles[i] & ~CULLED_TRIANGLE_IS_LIVE) >> 1;
+                    if (quad != previousLive)
+                        ret.push_back({ .node = (u8)node, .liveQuad = quad });
+                    previousLive = quad;
+                    continue;
+                }
+
                 u32 index = triangles[i] >> 8;
-                if ((triangles[i] & CULLED_TRIANGLE_IS_LIVE) != 0 || index == previous)
+                if (index == previous)
                     continue;
 
                 previous = index;
                 const auto& visible = visibleSprites[index];
-                ret.push_back({ sources[visible.sprite], sprites[visible.sprite], visible, (u8)node });
+                ret.push_back({ sources[visible.sprite], sprites[visible.sprite], visible, (u8)node, std::nullopt });
             }
         }
+
+        // These come after everything else
+        auto remaining = liveSprites.getRemainingQuads(node);
+        for (u32 i = 0; i < remaining.count; i++)
+            ret.push_back({ .node = (u8)node, .liveQuad = remaining.start + i });
     }
 
     return ret;

@@ -1,3 +1,15 @@
+## 1.2.6-alpha
+- Levels load faster now, this can be turned off in the settings
+- The objects of a level are created while its page is open, so there is a lot less left to load after pressing play
+- Fixed levels taking twice as long to load with some other mods installed
+- Shaders are now prepared while the game is starting, so the first level after an update doesn't take a lot longer anymore
+- Fixed other mods not being able to find the progress bar and the percentage label
+- Fixed objects being out of place after their group has been scaled up a lot
+- Fixed bright and dark patches in levels with shader triggers
+- Fixed animated objects sometimes showing the wrong image for one frame
+- Fixed the back of some portals having the wrong color
+- Fixed the order of overlapping objects in groups that move before they get on the screen
+
 ## 1.2.5-alpha
 - Fixed area triggers with a negative offset moving objects the game doesn't move
 - Fixed rotated objects showing up slightly too late or too early at the edges of the screen

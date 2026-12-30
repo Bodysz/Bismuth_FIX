@@ -53,6 +53,21 @@ void glObjectLabel(GLenum id, GLuint name, GLsizei length, const char* label) {
     #endif
 }
 
+using ProcGlGetObjectLabel = void(*)(GLenum, GLuint, GLsizei, GLsizei*, char*);
+
+std::string getObjectLabel(GLenum id, GLuint name) {
+    #ifdef GEODE_WINDOWS
+    static auto proc = (ProcGlGetObjectLabel)wglGetProcAddress("glGetObjectLabel");
+    char label[128] = {};
+    // Asking for something that doesn't exist would be an error
+    if (proc && (id != GL_PROGRAM || glIsProgram(name)))
+        proc(id, name, sizeof(label), nullptr, label);
+    return label;
+    #else
+    return "";
+    #endif
+}
+
 static float fullscreenQuad[] = {
     -1.0, -1.0,
     -1.0,  1.0,

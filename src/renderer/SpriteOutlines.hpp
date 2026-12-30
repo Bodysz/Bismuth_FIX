@@ -3,7 +3,6 @@
 #include <common.hpp>
 #include <vector>
 #include <Geode/Geode.hpp>
-#include "Shader.hpp"
 
 /*
     Most sprites have a lot of transparent pixels around them that take just
@@ -24,12 +23,4 @@ public:
         it's better to draw the whole sprite.
     */
     const std::vector<glm::vec2>& find(cocos2d::CCSprite* sprite);
-
-private:
-    // Returns nothing if the shader doesn't work
-    Shader* getPixelShader();
-
-private:
-    UPtr<Shader> pixelShader;
-    bool hasLoadedShader = false;
 };

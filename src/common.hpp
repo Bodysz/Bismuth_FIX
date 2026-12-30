@@ -125,6 +125,7 @@ inline bool isQualcommGPU() {
 bool isOpenGLAtLeastVersion(u32 major, u32 minor);
 
 void glObjectLabel(GLenum id, GLuint name, GLsizei length, const char* label);
+std::string getObjectLabel(GLenum id, GLuint name);
 
 /*
     Draws a fullscreen quad.

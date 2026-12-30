@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Geode/cocos/platform/win32/CCGL.h>
+#include <string_view>
 
 /*
     This file adds the required OpenGL 4.3 functions as
@@ -11,6 +12,7 @@
 #define GL_SHADER 0x82E1
 #define GL_PROGRAM 0x82E2
 #define GL_SHADER_BINARY_FORMAT_SPIR_V 0x9551
+#define GL_COMPLETION_STATUS 0x91B1
 #define GL_COMPUTE_SHADER 0x91B9
 #define GL_SHADER_STORAGE_BLOCK 0x92E6
 #define GL_SHADER_STORAGE_BUFFER 0x90D2
@@ -53,6 +55,11 @@ GLAD_API_CALL PFNGLSHADERSTORAGEBLOCKBINDINGPROC glad_glShaderStorageBlockBindin
 
 bool hasLoadedNewerOpenGLFunctions();
 void loadNewerOpenGLFunctions();
+
+bool hasOpenGLExtension(std::string_view name);
+
+// Lets the driver compile shaders on its own threads, GL_COMPLETION_STATUS tells when it's done
+bool enableBackgroundCompilation();
 
 void storeVAO();
 void restoreVAO();

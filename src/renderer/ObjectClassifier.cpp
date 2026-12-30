@@ -12,6 +12,8 @@
 #include <Geode/binding/TextGameObject.hpp>
 #include <Geode/binding/TransformTriggerGameObject.hpp>
 
+#include <ranges>
+
 using namespace geode::prelude;
 
 #define COLLISION_BLOCK_OBJECT_ID 143
@@ -30,7 +32,17 @@ ObjectClassifier::ObjectClassifier(PlayLayer* layer, BatchNodeTable& nodeTable)
 }
 
 ObjectClassifier::Kind ObjectClassifier::getKind(GameObject* object) {
-    auto [it, isNew] = kinds.try_emplace(*(void**)object, Kind::SPECIAL);
+    void* table = *(void**)object;
+    if (table == lastTable)
+        return lastKind;
+
+    lastTable = table;
+    lastKind  = findKind(object, table);
+    return lastKind;
+}
+
+ObjectClassifier::Kind ObjectClassifier::findKind(GameObject* object, void* table) {
+    auto [it, isNew] = kinds.try_emplace(table, Kind::SPECIAL);
     if (!isNew)
         return it->second;
 
@@ -42,6 +54,30 @@ ObjectClassifier::Kind ObjectClassifier::getKind(GameObject* object) {
         it->second = Kind::SIMPLE;
 
     return it->second;
+}
+
+ObjectClassifier::TriggerKind ObjectClassifier::getTriggerKind(EffectGameObject* trigger) {
+    void* table = *(void**)trigger;
+    if (table == lastTriggerTable)
+        return lastTriggerKind;
+
+    auto [it, isNew] = triggerKinds.try_emplace(table, TriggerKind::OTHER);
+    if (isNew)
+        it->second = findTriggerKind(trigger);
+
+    lastTriggerTable = table;
+    lastTriggerKind  = it->second;
+    return lastTriggerKind;
+}
+
+ObjectClassifier::TriggerKind ObjectClassifier::findTriggerKind(EffectGameObject* trigger) {
+    if (typeinfo_cast<AdvancedFollowTriggerObject*>(trigger)) return TriggerKind::FOLLOW;
+    if (typeinfo_cast<GradientTriggerObject*>(trigger))       return TriggerKind::GRADIENT;
+    if (typeinfo_cast<SFXTriggerGameObject*>(trigger))        return TriggerKind::SFX;
+    if (typeinfo_cast<CheckpointGameObject*>(trigger))        return TriggerKind::CHECKPOINT;
+    if (typeinfo_cast<KeyframeGameObject*>(trigger))          return TriggerKind::KEYFRAME;
+    if (typeinfo_cast<EnhancedTriggerObject*>(trigger))       return TriggerKind::ENHANCED;
+    return TriggerKind::OTHER;
 }
 
 //// TRIGGERS ////
@@ -105,20 +141,19 @@ static float getFloatPrecision(float value) {
 }
 
 // How much bigger a group gets, which makes everything that was lost before bigger too
-static float getGrowth(EffectGameObject* trigger) {
+static glm::vec2 getGrowth(EffectGameObject* trigger) {
     if (trigger->m_objectID != SCALE_TRIGGER_ID)
-        return 1.0f;
+        return { 1.0f, 1.0f };
 
     auto getScale = [](float scale, bool isDivided) {
         return std::abs(isDivided && scale != 0.0f ? 1.0f / scale : scale);
     };
 
     auto scale = static_cast<TransformTriggerGameObject*>(trigger);
-    return std::max({
+    return {
         getScale(scale->m_objectScaleX, scale->m_divideX),
-        getScale(scale->m_objectScaleY, scale->m_divideY),
-        1.0f
-    });
+        getScale(scale->m_objectScaleY, scale->m_divideY)
+    };
 }
 
 /*
@@ -129,7 +164,7 @@ static float getGrowth(EffectGameObject* trigger) {
     It's a lot worse when a group turns slowly. An object moves by nearly the same amount
     every step then, so it gets rounded the same way over and over again.
 */
-static float getDrift(EffectGameObject* trigger, CCPoint center, float radius) {
+static float getDrift(EffectGameObject* trigger, CCPoint center, float radius, glm::vec2 growth) {
     float steps = std::max(trigger->m_duration * STEPS_PER_SECOND, 1.0f);
     float precision = getFloatPrecision(std::max(std::abs(center.x), std::abs(center.y)));
 
@@ -142,7 +177,7 @@ static float getDrift(EffectGameObject* trigger, CCPoint center, float radius) {
             repeats = std::clamp(precision / change, 1.0f, steps);
     }
 
-    return precision * std::sqrt(steps * repeats * getGrowth(trigger) / 12.0f);
+    return precision * std::sqrt(steps * repeats * std::max({ growth.x, growth.y, 1.0f }) / 12.0f);
 }
 
 // How far away the objects of a group usually are from a point
@@ -181,12 +216,43 @@ void ObjectClassifier::addDriftingGroup(EffectGameObject* trigger) {
         return;
 
     float radius = getGroupRadius(id, center->m_startPosition);
-    float drift  = getDrift(trigger, center->m_startPosition, radius);
-    if (drift > DRIFT_LIMIT)
+    auto growth  = getGrowth(trigger);
+    float drift  = getDrift(trigger, center->m_startPosition, radius, growth);
+
+    // Nobody knows when these are going to be used
+    if (!trigger->m_isTouchTriggered && !trigger->m_isSpawnTriggered)
+        groupChanges[id].push_back({ trigger->m_startPosition.x, drift, growth });
+    else if (drift > DRIFT_LIMIT)
         driftingGroups.push_back({ drift, id });
 }
 
+/*
+    Some levels keep a group tiny until it's needed. The objects are only off by
+    very little at first, but that gets a lot bigger together with the group.
+*/
+float ObjectClassifier::getHighestDrift(std::vector<GroupChange>& changes) {
+    std::stable_sort(changes.begin(), changes.end(), [](const GroupChange& a, const GroupChange& b) {
+        return a.position < b.position;
+    });
+
+    glm::vec2 laterGrowth = { 1.0f, 1.0f };
+    float ret = 0.0f;
+
+    for (const auto& change : std::views::reverse(changes)) {
+        ret = std::max(ret, change.drift * std::max(laterGrowth.x, laterGrowth.y));
+        laterGrowth = glm::max(laterGrowth * change.growth, 1.0f);
+    }
+
+    return ret;
+}
+
 void ObjectClassifier::findDriftingGroups() {
+    for (auto& [id, changes] : groupChanges) {
+        float drift = getHighestDrift(changes);
+        if (drift > DRIFT_LIMIT)
+            driftingGroups.push_back({ drift, id });
+    }
+
     std::sort(driftingGroups.begin(), driftingGroups.end(), std::greater<>());
     usize objectCount = 0;
 
@@ -200,6 +266,18 @@ void ObjectClassifier::findDriftingGroups() {
 
         objectCount += count;
         unsupportedGroups.set(id);
+    }
+}
+
+void ObjectClassifier::addPositionTargets(std::initializer_list<int> ids) {
+    for (int id : ids) {
+        bool isGroup = id >= 0 && id < GROUP_ID_COUNT;
+        if (isGroup && knownPositionTargets[id])
+            continue;
+
+        if (isGroup)
+            knownPositionTargets.set(id);
+        positionTargets.insert(id);
     }
 }
 
@@ -219,42 +297,58 @@ void ObjectClassifier::addTrigger(EffectGameObject* trigger) {
     }
 
     if (!isTargetPositionUnused(trigger))
-        positionTargets.insert(trigger->m_targetGroupID);
+        addPositionTargets({ trigger->m_targetGroupID });
 
-    positionTargets.insert({
+    addPositionTargets({
         trigger->m_centerGroupID,
         trigger->m_targetModCenterID,
         trigger->m_rotationTargetID,
         trigger->m_specialTarget
     });
 
-    if (auto follow = typeinfo_cast<AdvancedFollowTriggerObject*>(trigger)) {
-        positionTargets.insert({
+    switch (getTriggerKind(trigger)) {
+    case TriggerKind::FOLLOW: {
+        auto follow = static_cast<AdvancedFollowTriggerObject*>(trigger);
+        addPositionTargets({
             follow->m_startSpeedReference,
             follow->m_startDirectionReference,
             follow->m_maxRangeReference
         });
-    } else if (auto gradient = typeinfo_cast<GradientTriggerObject*>(trigger)) {
-        positionTargets.insert({
+        break;
+    }
+    case TriggerKind::GRADIENT: {
+        auto gradient = static_cast<GradientTriggerObject*>(trigger);
+        addPositionTargets({
             gradient->m_upBottomLeftID,
             gradient->m_downBottomRightID,
             gradient->m_leftTopLeftID,
             gradient->m_rightTopRightID
         });
-    } else if (auto sfx = typeinfo_cast<SFXTriggerGameObject*>(trigger)) {
-        positionTargets.insert({ sfx->m_sfxGroup, sfx->m_groupID });
-    } else if (auto checkpoint = typeinfo_cast<CheckpointGameObject*>(trigger))
-        positionTargets.insert(checkpoint->m_respawnID);
-    else if (auto keyframe = typeinfo_cast<KeyframeGameObject*>(trigger))
-        positionTargets.insert(keyframe->m_keyframeGroup);
-
-    if (auto enhanced = typeinfo_cast<EnhancedTriggerObject*>(trigger)) {
-        positionTargets.insert({
+        break;
+    }
+    case TriggerKind::SFX: {
+        auto sfx = static_cast<SFXTriggerGameObject*>(trigger);
+        addPositionTargets({ sfx->m_sfxGroup, sfx->m_groupID });
+        break;
+    }
+    case TriggerKind::CHECKPOINT:
+        addPositionTargets({ static_cast<CheckpointGameObject*>(trigger)->m_respawnID });
+        break;
+    case TriggerKind::KEYFRAME:
+        addPositionTargets({ static_cast<KeyframeGameObject*>(trigger)->m_keyframeGroup });
+        break;
+    case TriggerKind::ENHANCED: {
+        auto enhanced = static_cast<EnhancedTriggerObject*>(trigger);
+        addPositionTargets({
             enhanced->m_minXID,
             enhanced->m_minYID,
             enhanced->m_maxXID,
             enhanced->m_maxYID
         });
+        break;
+    }
+    case TriggerKind::OTHER:
+        break;
     }
 }
 
@@ -325,13 +419,22 @@ bool ObjectClassifier::isInGroup(GameObject* object, const std::bitset<GROUP_ID_
 }
 
 bool ObjectClassifier::hasOnlySprites(CCSprite* sprite) {
+    // Nearly all of the children have the same class
+    static void* spriteTable = nullptr;
+
     auto children = sprite->getChildren();
     if (!children)
         return true;
 
     for (auto child : CCArrayExt<CCNode*, false>(children)) {
-        auto childSprite = typeinfo_cast<CCSprite*>(child);
-        if (!childSprite || !hasOnlySprites(childSprite))
+        void* table = *(void**)child;
+        if (table != spriteTable) {
+            if (!typeinfo_cast<CCSprite*>(child))
+                return false;
+            spriteTable = table;
+        }
+
+        if (!hasOnlySprites(static_cast<CCSprite*>(child)))
             return false;
     }
     return true;

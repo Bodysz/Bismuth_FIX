@@ -46,6 +46,14 @@ public:
 
     inline u32 getQuadCount() const { return quads.size(); }
 
+    // Whether the GPU already draws this one
+    inline bool isIgnored(cocos2d::CCSprite* sprite) const { return ignoredSprites.contains(sprite); }
+
+    // The child of the batch node a quad belongs to, only known if there are ignored sprites
+    inline cocos2d::CCSprite* getOwner(u32 quad) const { return quad < owners.size() ? owners[quad] : nullptr; }
+
+    static void appendQuads(cocos2d::CCSprite* sprite, std::vector<cocos2d::ccV3F_C4B_T2F_Quad>& quads);
+
 private:
     struct PartInfo {
         u32 index;
@@ -58,8 +66,6 @@ private:
 
     // Uploads the parts that are not the same as in the previous frame
     void uploadParts();
-
-    static void appendQuads(cocos2d::CCSprite* sprite, std::vector<cocos2d::ccV3F_C4B_T2F_Quad>& quads);
 
 private:
     std::unordered_map<u64, PartInfo> partInfos;
@@ -74,6 +80,10 @@ private:
     std::vector<cocos2d::ccV3F_C4B_T2F_Quad> quads;
     std::vector<cocos2d::ccV3F_C4B_T2F_Quad> nodeQuads;
     std::vector<QuadRange> remainingQuads;
+
+    // These are only for debugging
+    std::vector<cocos2d::CCSprite*> owners;
+    std::vector<cocos2d::CCSprite*> nodeOwners;
 
     UPtr<Buffer> partBuffer = nullptr;
     UPtr<Buffer> quadBuffer = nullptr;

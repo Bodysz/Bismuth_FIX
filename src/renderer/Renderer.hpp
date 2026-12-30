@@ -12,7 +12,7 @@
 #include "LiveSprites.hpp"
 #include "ObjectClassifier.hpp"
 #include "ObjectSet.hpp"
-#include "Shader.hpp"
+#include "RendererShaders.hpp"
 #include "SpriteStore.hpp"
 #include "TriggerTracker.hpp"
 #include "VisibleArea.hpp"
@@ -100,6 +100,7 @@ public:
     inline TriggerTracker& getTriggerTracker() { return triggerTracker; }
     inline AreaEffects& getAreaEffects() { return areaEffects; }
     inline SpriteStore& getSpriteStore() { return spriteStore; }
+    inline LiveSprites& getLiveSprites() { return liveSprites; }
     inline const BatchNodeTable& getNodeTable() const { return nodeTable; }
 
     inline float getGameTimer() const { return gameTimer; }
@@ -124,6 +125,9 @@ public:
 
     // The part of the level that is on screen
     inline const VisibleArea& getVisibleArea() const { return firstVisibleArea; }
+
+    // Black sprites can still change how the image looks if that is the case
+    bool isOpacityUsed() const;
 
 private:
     Renderer(PlayLayer* layer);
@@ -229,9 +233,7 @@ private:
     ChannelSet blendingChannels;
     ChannelSet variableChannels;
 
-    UPtr<Shader> chunkCullingShader = nullptr;
-    UPtr<Shader> cullingShader = nullptr;
-    UPtr<Shader> drawingShader = nullptr;
+    RendererShaders& shaders = RendererShaders::get();
     i32 mvpLocation = -1;
     i32 directQuadStartLocation = -1;
 

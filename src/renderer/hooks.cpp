@@ -3,11 +3,28 @@
 
 using namespace geode::prelude;
 
+$on_mod(Loaded) {
+    // The loading screen has to be there first
+    queueInMainThread([] {
+        if (Mod::get()->getSettingValue<bool>("enabled") && isOpenGLAtLeastVersion(4, 3))
+            RendererShaders::get().compileInBackground();
+    });
+}
+
 static bool isLevelStarting = false;
 static bool isLevelEnding = false;
 
 #include <Geode/modify/PlayLayer.hpp>
 class $modify(RendererPlayLayer, PlayLayer) {
+    struct Fields {
+        CCNode* container = nullptr;
+    };
+
+    static void onModify(auto& self) {
+        if (auto result = self.setHookPriorityPre("PlayLayer::setupHasCompleted", Priority::First); !result)
+            log::warn("Unable to change the order of the hooks: {}", result.unwrapErr());
+    }
+
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         if (!PlayLayer::init(level, dontCreateObjects))
             return false;
@@ -23,6 +40,13 @@ class $modify(RendererPlayLayer, PlayLayer) {
     }
 
     void setupHasCompleted() {
+        // Node IDs finds the progress bar and the labels by looking at what has been added while
+        // the game does this. There can't be anything else, so everything goes in here instead.
+        auto container = CCNode::create();
+        container->setID("container"_spr);
+        addChild(container, 1000);
+        m_fields->container = container;
+
         isLevelStarting = true;
         PlayLayer::setupHasCompleted();
         isLevelStarting = false;
@@ -35,7 +59,7 @@ class $modify(RendererPlayLayer, PlayLayer) {
             isLevelStarting = false;
 
             if (auto renderer = Renderer::create(this))
-                addChild(renderer);
+                m_fields->container->addChild(renderer);
         }
 
         auto renderer = Renderer::get(this);

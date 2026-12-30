@@ -14,11 +14,11 @@ using namespace geode::prelude;
 #define MIN_IMAGE_SHARE 0.0002f
 #define MAX_IMAGE_COUNT 60
 
+// Size of the places that are compared to find the worst one
+#define BLOCK_SIZE 16
+
 // Saving an image makes the game lag, which is something it doesn't always look right after
 #define SKIPPED_FRAMES 3
-
-// Objects that are drawn right after each other are often close to each other too
-#define ORDER_LOOK_BACK 16
 
 static constexpr const char* KIND_NAMES[] = { "missing", "extra", "moved", "color", "layer", "order" };
 
@@ -38,6 +38,13 @@ DifferenceReport::DifferenceReport(Renderer& renderer) : renderer(renderer) {
     auto level = renderer.getPlayLayer()->m_level;
     file << fmt::format("{} by {} ({})\n", level->m_levelName, level->m_creatorName, level->m_levelID.value());
     file << "Bismuth " << Mod::get()->getVersion().toVString() << "\n";
+
+    for (auto object : CCArrayExt<GameObject*, false>(renderer.getPlayLayer()->m_objects)) {
+        if (renderer.getLiveSprites().isIgnored(object))
+            continue;
+        for (CCSprite* sprite : { (CCSprite*)object, object->m_colorSprite, object->m_glowSprite })
+            liveObjects[sprite] = object;
+    }
 }
 
 DifferenceReport::~DifferenceReport() {
@@ -120,6 +127,7 @@ void DifferenceReport::add(
         lastImageShare = share;
         skippedFrames  = SKIPPED_FRAMES;
         saveImages(vanilla, bismuth, width, height);
+        writeWorstPlace(vanilla, bismuth, width, height);
     }
 
     // The game could crash before the end of the level
@@ -171,12 +179,40 @@ void DifferenceReport::addGameSprites(CCSprite* sprite, u8 node) {
         addGameSprites(static_cast<CCSprite*>(children->objectAtIndex(index)), node);
 }
 
+void DifferenceReport::addLiveSprites(CCSprite* sprite, u8 node) {
+    std::vector<ccV3F_C4B_T2F_Quad> quads;
+    LiveSprites::appendQuads(sprite, quads);
+    liveRanges[sprite] = { (u32)gameSprites.size(), (u32)quads.size() };
+
+    for (const auto& quad : quads) {
+        auto color = quad.bl.colors;
+        gameSprites.push_back({
+            sprite,
+            {
+                { toGLM(quad.tl.vertices), toGLM(quad.bl.vertices), toGLM(quad.tr.vertices), toGLM(quad.br.vertices) },
+                { color.r, color.g, color.b, color.a },
+                node,
+                (u32)gameSprites.size()
+            }
+        });
+    }
+}
+
+GameObject* DifferenceReport::getObject(CCSprite* sprite) const {
+    if (auto source = renderer.getSpriteStore().getSource(sprite))
+        return source->object;
+
+    auto it = liveObjects.find(sprite);
+    return it != liveObjects.end() ? it->second : nullptr;
+}
+
 bool DifferenceReport::isVisible(const Quad& quad) const {
     const auto& nodes = renderer.getNodeTable().getNodes();
     auto color = quad.color;
 
     bool isEmpty = color.r == 0 && color.g == 0 && color.b == 0;
-    if (isEmpty && (color.a == 0 || nodes[quad.node]->getBlendFunc().dst == GL_ONE))
+    bool isAdded = nodes[quad.node]->getBlendFunc().dst == GL_ONE && !renderer.isOpacityUsed();
+    if (isEmpty && (color.a == 0 || isAdded))
         return false;
 
     const auto& area = renderer.getVisibleArea();
@@ -200,15 +236,24 @@ static i32 getColorDistance(const ::RGBA& a, const ::RGBA& b) {
     return std::abs(a.r - b.r) + std::abs(a.g - b.g) + std::abs(a.b - b.b) + std::abs(a.a - b.a);
 }
 
+// The corners can be in any order
+static bool hasSameCorners(const std::array<glm::vec2, 4>& a, const std::array<glm::vec2, 4>& b) {
+    return std::ranges::all_of(a, [&](const glm::vec2& corner) {
+        return std::ranges::any_of(b, [&](const glm::vec2& other) { return isCloseTo(corner, other); });
+    });
+}
+
 void DifferenceReport::compareSprites() {
     counts.fill(0);
     gameSprites.clear();
     gameSpriteIndices.clear();
+    liveRanges.clear();
 
+    const auto& liveSprites = renderer.getLiveSprites();
     const auto& nodes = renderer.getNodeTable().getNodes();
     for (usize i = 0; i < nodes.size(); i++) {
         for (auto sprite : CCArrayExt<CCSprite*, false>(nodes[i]->getChildren()))
-            addGameSprites(sprite, i);
+            liveSprites.isIgnored(sprite) ? addGameSprites(sprite, i) : addLiveSprites(sprite, i);
     }
 
     auto drawnSprites = renderer.getSpriteStore().readDrawnSprites();
@@ -220,6 +265,21 @@ void DifferenceReport::compareSprites() {
     std::vector<std::pair<const Quad*, const Quad*>> pairs;
 
     for (const auto& drawn : drawnSprites) {
+        if (drawn.liveQuad) {
+            auto it = liveRanges.find(liveSprites.getOwner(*drawn.liveQuad));
+            if (it == liveRanges.end() || it->second.drawnCount == it->second.count)
+                continue;
+
+            // They come straight from the game, so only the place they are drawn in can be wrong
+            auto& expected = gameSprites[it->second.start + it->second.drawnCount++];
+            expected.isMatched = true;
+            quads.push_back(expected.quad);
+            quads.back().node  = drawn.node;
+            quads.back().order = quads.size() - 1;
+            pairs.push_back({ &expected.quad, &quads.back() });
+            continue;
+        }
+
         glm::mat2 transform = drawn.visible.transform;
         glm::vec2 position  = drawn.visible.position;
         glm::vec2 right     = drawn.sprite.right;
@@ -269,7 +329,7 @@ void DifferenceReport::compareSprites() {
 
         auto source = renderer.getSpriteStore().getSource(expected.sprite);
 
-        if (source->isAnimated) {
+        if (source && source->isAnimated) {
             // The other corners depend on whether the image is flipped
             auto center = (expected.quad.corners[1] + expected.quad.corners[2]) * 0.5f;
             auto it = animatedQuads.end();
@@ -290,14 +350,16 @@ void DifferenceReport::compareSprites() {
 
             if (it != animatedQuads.end()) {
                 auto actual = quads[*it];
-                actual.corners = expected.quad.corners;
+                // Another image usually has another size
+                if (hasSameCorners(actual.corners, expected.quad.corners))
+                    actual.corners = expected.quad.corners;
                 compareQuads(source->object, expected.sprite, expected.quad, actual);
                 animatedQuads.erase(it);
                 continue;
             }
         }
 
-        addLine(Kind::MISSING, source->object, &expected.quad, nullptr);
+        addLine(Kind::MISSING, getObject(expected.sprite), &expected.quad, nullptr);
     }
 
     for (u32 index : animatedQuads) {
@@ -306,6 +368,7 @@ void DifferenceReport::compareSprites() {
     }
 
     compareOrder(pairs);
+    drawnQuads = std::move(quads);
 }
 
 void DifferenceReport::compareQuads(GameObject* object, CCSprite* sprite, const Quad& expected, const Quad& actual) {
@@ -354,22 +417,83 @@ void DifferenceReport::compareOrder(std::vector<std::pair<const Quad*, const Qua
         if (nodes[actual->node]->getBlendFunc().dst == GL_ONE || !isVisible(*expected))
             continue;
 
-        for (usize j = i - std::min<usize>(i, ORDER_LOOK_BACK); j < i; j++) {
+        // The sprites of a node all come after each other
+        for (usize j = i; j-- > 0 && quads[j].second->node == actual->node;) {
             const auto& [otherExpected, otherActual] = quads[j];
 
             if (
-                otherActual->node == actual->node &&
-                otherExpected->node == expected->node &&
                 otherExpected->order > expected->order &&
+                otherExpected->node == expected->node &&
                 isTouching(otherExpected->corners, expected->corners) &&
                 isVisible(*otherExpected)
             ) {
-                auto source = renderer.getSpriteStore().getSource(gameSprites[expected->order].sprite);
-                addLine(Kind::ORDER, source->object, expected, otherExpected);
+                addLine(Kind::ORDER, getObject(gameSprites[expected->order].sprite), expected, otherExpected);
                 break;
             }
         }
     }
+}
+
+static bool isInside(const std::array<glm::vec2, 4>& corners, const glm::vec2& point) {
+    bool hasLeft = false, hasRight = false;
+
+    for (auto [from, to] : { std::pair(0, 1), std::pair(1, 3), std::pair(3, 2), std::pair(2, 0) }) {
+        auto edge   = corners[to] - corners[from];
+        auto offset = point - corners[from];
+        float side  = edge.x * offset.y - edge.y * offset.x;
+        hasLeft  |= side > 0.0f;
+        hasRight |= side < 0.0f;
+    }
+
+    return !hasLeft || !hasRight;
+}
+
+void DifferenceReport::writeWorstPlace(
+    const std::vector<u8>& vanilla,
+    const std::vector<u8>& bismuth,
+    u32 width,
+    u32 height
+) {
+    u32 worst = 0;
+    glm::uvec2 worstBlock = { 0, 0 };
+
+    for (u32 y = 0; y + BLOCK_SIZE <= height; y += BLOCK_SIZE) {
+        for (u32 x = 0; x + BLOCK_SIZE <= width; x += BLOCK_SIZE) {
+            u32 total = 0;
+            for (u32 i = 0; i < BLOCK_SIZE * BLOCK_SIZE; i++) {
+                usize pixel = ((usize)(y + i / BLOCK_SIZE) * width + x + i % BLOCK_SIZE) * 4;
+                for (usize c = 0; c < 3; c++)
+                    total += std::abs(vanilla[pixel + c] - bismuth[pixel + c]);
+            }
+
+            if (total > worst) {
+                worst = total;
+                worstBlock = { x, y };
+            }
+        }
+    }
+
+    const auto& area = renderer.getVisibleArea();
+    auto share = (glm::vec2(worstBlock) + BLOCK_SIZE * 0.5f) / glm::vec2(width, height);
+    auto point = area.getPosition() + area.getRight() * (area.getSize().x * share.x) + area.getUp() * (area.getSize().y * share.y);
+
+    auto write = [&](const char* name, const Quad& quad, CCSprite* sprite) {
+        if (!isInside(quad.corners, point) || !isVisible(quad))
+            return;
+
+        auto object = sprite ? getObject(sprite) : nullptr;
+        file << fmt::format(
+            "\t{}\t{}\tnode {}\tcolor {},{},{},{}\tobject {} {}\n",
+            name, quad.order, quad.node, quad.color.r, quad.color.g, quad.color.b, quad.color.a,
+            object ? object->m_objectID : 0, object ? object->m_uniqueID : 0
+        );
+    };
+
+    file << fmt::format("{}\tplace\t{:.1f},{:.1f}\tpixel {},{}\n", place, point.x, point.y, worstBlock.x, height - worstBlock.y);
+    for (const auto& sprite : gameSprites)
+        write("game", sprite.quad, sprite.sprite);
+    for (const auto& quad : drawnQuads)
+        write("mod", quad, nullptr);
 }
 
 //// WRITING ////

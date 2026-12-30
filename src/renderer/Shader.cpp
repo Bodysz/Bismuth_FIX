@@ -6,11 +6,11 @@
 #include <memory>
 #include <optional>
 #include <sstream>
-#include <vector>
 
 using namespace geode;
 
 Shader::~Shader() {
+    deleteStages();
     if (program)
         glDeleteProgram(program);
 }
@@ -111,37 +111,17 @@ static bool isShaderSuccessOrPrintError(u32 shader, i32 type) {
     return true;
 }
 
-static u32 createShader(i32 type, const char* source) {
-    u32 shader = glCreateShader(type);
-    glShaderSource(shader, 1, &source, NULL);
-    glCompileShader(shader);
-
-    if (!isShaderSuccessOrPrintError(shader, type)) {
-        glDeleteShader(shader);
-        return 0;
-    }
-
-    return shader;
-}
-
-static u32 createShaderProgram(const std::vector<u32>& shaders) {
-    u32 program = glCreateProgram();
-    for (auto shader : shaders)
-        glAttachShader(program, shader);
-    glLinkProgram(program);
-
-    int success;
+static bool isProgramSuccessOrPrintError(u32 program) {
+    i32 success;
     glGetProgramiv(program, GL_LINK_STATUS, &success);
     if (!success) {
         char log[512];
         glGetProgramInfoLog(program, 512, NULL, log);
         geode::log::error("Failed to link shader program:");
         printErrorLog(log);
-        glDeleteProgram(program);
-        return 0;
+        return false;
     }
-
-    return program;
+    return true;
 }
 
 static inline std::string generatePreCode(std::map<std::string, std::string> macroVariables) {
@@ -151,7 +131,23 @@ static inline std::string generatePreCode(std::map<std::string, std::string> mac
     return preCode;
 }
 
+static UPtr<Shader> waitFor(UPtr<Shader> shader) {
+    return shader && shader->finish() ? std::move(shader) : nullptr;
+}
+
 UPtr<Shader> Shader::create(
+    const asp::fs::Path& vertexPath,
+    const asp::fs::Path& fragmentPath,
+    std::map<std::string, std::string> macroVariables
+) {
+    return waitFor(start(vertexPath, fragmentPath, std::move(macroVariables)));
+}
+
+UPtr<Shader> Shader::createCompute(const asp::fs::Path& path, std::map<std::string, std::string> macroVariables) {
+    return waitFor(startCompute(path, std::move(macroVariables)));
+}
+
+UPtr<Shader> Shader::start(
     const asp::fs::Path& vertexPath,
     const asp::fs::Path& fragmentPath,
     std::map<std::string, std::string> macroVariables
@@ -164,49 +160,76 @@ UPtr<Shader> Shader::create(
     if (!vertexSource || !fragmentSource)
         return nullptr;
 
-    u32 vertexShader   = createShader(GL_VERTEX_SHADER, vertexSource.value().c_str());
-    u32 fragmentShader = createShader(GL_FRAGMENT_SHADER, fragmentSource.value().c_str());
-
-    if (!vertexShader || !fragmentShader) {
-        if (vertexShader)   glDeleteShader(vertexShader);
-        if (fragmentShader) glDeleteShader(fragmentShader);
-        return nullptr;
-    }
-
-    u32 program = createShaderProgram({vertexShader, fragmentShader});
-
-    glDeleteShader(vertexShader);
-    glDeleteShader(fragmentShader);
-
-    if (program == 0)
-        return nullptr;
-
     auto ret = std::make_unique<Shader>();
-    ret->program = program;
+    ret->addStage(GL_VERTEX_SHADER, vertexSource.value());
+    ret->addStage(GL_FRAGMENT_SHADER, fragmentSource.value());
+    ret->link(fragmentPath.string());
     return ret;
 }
 
-UPtr<Shader> Shader::createCompute(const asp::fs::Path& path, std::map<std::string, std::string> macroVariables) {
-    auto preCode = generatePreCode(macroVariables);
-
-    auto source = readShaderFile(path, preCode);
+UPtr<Shader> Shader::startCompute(const asp::fs::Path& path, std::map<std::string, std::string> macroVariables) {
+    auto source = readShaderFile(path, generatePreCode(macroVariables));
     if (!source)
         return nullptr;
 
-    u32 shader = createShader(GL_COMPUTE_SHADER, source.value().c_str());
-    if (!shader)
-        return nullptr;
-
-    u32 program = createShaderProgram({shader});
-
-    glDeleteShader(shader);
-
-    if (program == 0)
-        return nullptr;
-
     auto ret = std::make_unique<Shader>();
-    ret->program = program;
+    ret->addStage(GL_COMPUTE_SHADER, source.value());
+    ret->link(path.string());
     return ret;
+}
+
+void Shader::addStage(i32 type, const std::string& code) {
+    const char* source = code.c_str();
+
+    u32 shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, NULL);
+    glCompileShader(shader);
+    stages.push_back({ type, shader });
+}
+
+void Shader::link(const std::string& name) {
+    program = glCreateProgram();
+    for (auto& stage : stages)
+        glAttachShader(program, stage.shader);
+
+    label = fmt::format("{}/{}", Mod::get()->getID(), name);
+    glObjectLabel(GL_PROGRAM, program, label.size(), label.c_str());
+
+    // Everything after this that has to do with the program makes the driver finish it first
+    glLinkProgram(program);
+}
+
+bool Shader::isReady() const {
+    i32 isDone = GL_TRUE;
+    glGetProgramiv(program, GL_COMPLETION_STATUS, &isDone);
+    return isDone;
+}
+
+bool Shader::finish() {
+    bool isValid = true;
+    for (auto& stage : stages)
+        isValid = isShaderSuccessOrPrintError(stage.shader, stage.type) && isValid;
+
+    if (isValid)
+        isValid = isProgramSuccessOrPrintError(program);
+
+    deleteStages();
+    return isValid;
+}
+
+void Shader::deleteStages() {
+    for (auto& stage : stages)
+        glDeleteShader(stage.shader);
+    stages.clear();
+}
+
+bool Shader::exists() const {
+    return getObjectLabel(GL_PROGRAM, program) == label;
+}
+
+void Shader::abandon() {
+    program = 0;
+    stages.clear();
 }
 
 static void bindBufferToShader(u32 program, u32 index, u32 binding, bool ssbo) {

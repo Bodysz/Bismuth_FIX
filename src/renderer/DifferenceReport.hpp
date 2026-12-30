@@ -62,7 +62,17 @@ private:
         bool isMatched = false;
     };
 
+    // The quads of something that is still updated by the game
+    struct LiveRange {
+        u32 start;
+        u32 count;
+        u32 drawnCount = 0;
+    };
+
     void addGameSprites(cocos2d::CCSprite* sprite, u8 node);
+    void addLiveSprites(cocos2d::CCSprite* sprite, u8 node);
+
+    GameObject* getObject(cocos2d::CCSprite* sprite) const;
 
     void compareSprites();
     void compareQuads(GameObject* object, cocos2d::CCSprite* sprite, const Quad& expected, const Quad& actual);
@@ -71,6 +81,9 @@ private:
     bool isVisible(const Quad& quad) const;
 
     void addLine(Kind kind, GameObject* object, const Quad* expected, const Quad* actual);
+
+    // Lists everything that is drawn in the place that looks the most different
+    void writeWorstPlace(const std::vector<u8>& vanilla, const std::vector<u8>& bismuth, u32 width, u32 height);
 
     void saveImages(const std::vector<u8>& vanilla, const std::vector<u8>& bismuth, u32 width, u32 height);
 
@@ -89,7 +102,10 @@ private:
     u32 skippedFrames = 0;
 
     std::vector<GameSprite> gameSprites;
+    std::vector<Quad> drawnQuads;
     std::unordered_map<cocos2d::CCSprite*, u32> gameSpriteIndices;
+    std::unordered_map<cocos2d::CCSprite*, LiveRange> liveRanges;
+    std::unordered_map<cocos2d::CCSprite*, GameObject*> liveObjects;
 
     std::array<u32, (usize)Kind::COUNT> counts;
     // Every object only gets written down once
